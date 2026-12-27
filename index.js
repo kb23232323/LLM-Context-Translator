@@ -10,6 +10,7 @@ import {
     event_types,
     getRequestHeaders,
     saveSettingsDebounced,
+    saveSettings as persistAccount,
     substituteParams,
     updateMessageBlock,
 } from '../../../../script.js';
@@ -18,7 +19,7 @@ import { key, privateFields, parseBackup, portable, promptKeys } from './storage
 import { extension_settings, getContext } from '../../../extensions.js';
 import { getRegexScripts, RegexProvider } from '../../regex/engine.js';
 import { oai_settings } from '../../../openai.js';
-import { SECRET_KEYS, secret_state } from '../../../secrets.js';
+import { SECRET_KEYS, secret_state, readSecretState } from '../../../secrets.js';
 import { POPUP_TYPE, callGenericPopup } from '../../../popup.js';
 
 const STORAGE_KEY = 'llm_translator_plus_settings';
@@ -577,17 +578,20 @@ function getCustomConnectionParams() {
         throw new Error('커스텀 엔드포인트 URL이 설정되지 않았습니다.');
     }
 
-    let headers = usingOwnCustom
+    const headers = usingOwnCustom
         ? settings.customHeaders || ''
         : substituteParams(oai_settings.custom_include_headers || '');
-    const key = usingOwnCustom ? (settings.customApiKey || '').trim() : '';
-    if (key) {
-        // 백엔드에서 추가 헤더가 기본 Authorization 헤더를 덮어씀
-        headers = `Authorization: ${JSON.stringify('Bearer ' + key)}\n${headers}`;
+    if (usingOwnCustom && (savingKey || settings.customApiKey.trim())) {
+        throw Error('API 키 저장을 완료한 뒤 다시 시도하세요.');
     }
-
+    const id = linkedKey();
+    if (usingOwnCustom && id && !secret_state[SECRET_KEYS.CUSTOM]?.some((item) => item.id === id)) {
+        throw Error('저장된 번역기 키를 찾지 못했습니다. 연결 탭에서 다시 입력하세요.');
+    }
     return {
         custom_url: url,
+        // Never fall back to the main chat's active credential on a different endpoint.
+        ...(usingOwnCustom ? { secret_id: id || 'llm-plus-no-key' } : {}),
         custom_include_headers: headers,
         custom_include_body: usingOwnCustom
             ? settings.customBody || ''
@@ -1108,10 +1112,86 @@ function legacy() {
     return parseBackup({ settings: old, presets: saved }, defaults);
 }
 
-function save() {
-    extension_settings[key] = portable(settings, presets);
-    saveSettingsDebounced();
+// The account keeps only an endpoint-bound reference. Portable backups never include it.
+let connection = { url: '', secretId: '' };
+let savingKey = null;
+function linkedKey() {
+    return settings.customUrl.trim() === connection.url ? connection.secretId : '';
+}
+function loadConnection(saved) {
+    const { url, secretId } = saved?.connection ?? {};
+    if (typeof url !== 'string') return;
+    connection = { url: url.trim(), secretId: typeof secretId === 'string' ? secretId : '' };
+    settings.customUrl = connection.url;
+}
+function keyStatus() {
+    const id = linkedKey();
+    const input = field('customApiKey');
+    input.placeholder = savingKey ? '저장 중…' : id ? '••••••••  저장됨 · 교체하려면 입력' : 'API 키 입력 (선택)';
+    input.disabled = Boolean(savingKey);
+    field('customUrl').disabled = Boolean(savingKey);
+    el('unlink').hidden = !id;
+    el('unlink').disabled = Boolean(savingKey);
+}
+async function secretRequest(action, fields = {}) {
+    const r = await fetch('/api/secrets/' + action, {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify({ key: SECRET_KEYS.CUSTOM, ...fields }),
+    });
+    if (!r.ok) throw Error('실리태번 키 저장소 요청 실패 (' + r.status + ')');
+    return action === 'rotate' ? null : r.json();
+}
+async function storeKey(value) {
+    const state = await secretRequest('read');
+    if (!Object.hasOwn(state, SECRET_KEYS.CUSTOM)) throw Error('기존 채팅 키 상태를 확인할 수 없습니다.');
+    const records = state[SECRET_KEYS.CUSTOM] || [];
+    const previous = records.find((item) => item.active);
+    // ST activates a new secret on write. Keep a keyless main connection keyless too.
+    const { id } = await secretRequest('write', { value, label: 'LLM 번역기 Plus' });
+    if (!id) throw Error('키 저장에 실패했습니다.');
+    try {
+        if (previous) await secretRequest('rotate', { id: previous.id });
+        else await secretRequest('write', { value: '', label: '기본 연결 (키 없음)' });
+    } catch {
+        throw Error('기본 채팅 키 복원에 실패했습니다. 실리태번 연결에서 활성 키를 확인하세요.');
+    } finally {
+        await readSecretState();
+    }
+    return id;
+}
+async function commitKey() {
+    if (savingKey) return savingKey;
+    const value = settings.customApiKey.trim();
+    const url = settings.customUrl.trim();
+    if (!value || !url || !field('customUrl').checkValidity()) return;
+    if (!/^https?:\/\//i.test(url)) return notify('http 또는 https 주소를 입력하세요.', 'warning');
+    savingKey = storeKey(value);
+    keyStatus();
+    try {
+        const id = await savingKey;
+        if (settings.customUrl.trim() === url) {
+            connection = { url, secretId: id };
+            settings.customApiKey = '';
+            field('customApiKey').value = '';
+            await save(true);
+        }
+    } catch (e) {
+        notify(e.message, 'error');
+    } finally {
+        savingKey = null;
+        keyStatus();
+    }
+}
+
+function save(immediate = false) {
+    extension_settings[key] = {
+        ...portable(settings, presets),
+        connection: { url: settings.customUrl.trim(), secretId: linkedKey() },
+    };
     el('status').textContent = '저장 대기 중…';
+    if (immediate) return persistAccount();
+    saveSettingsDebounced();
 }
 
 function stopAll() {
@@ -1423,7 +1503,7 @@ function mount() {
     const c = control;
     panel.innerHTML = `
     <div class="inline-drawer">
-      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.0.4</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.0.5</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
       <div class="inline-drawer-content">
         <div class="lt-body">
           <div class="lt-head">${c('enabled', '번역기 사용')}<small id="lt-status">실리태번 계정에 자동 저장</small></div>
@@ -1447,9 +1527,9 @@ function mount() {
             ${c('apiModel', '모델 ID', 'text', 'list="lt-models" placeholder="실리태번 모델 사용"')}
             <datalist id="lt-models"></datalist>
             <div id="lt-custom">
-              <small>연결 주소와 인증 정보는 이 탭에서만 유지됩니다. 계속 사용할 연결은 실리태번에서 설정해 주세요.</small>
+              <small>주소는 계정에, API 키는 실리태번 키 저장소에 자동 저장됩니다. 추가 헤더와 본문은 이 탭에서만 사용합니다.</small>
               ${c('customUrl', '엔드포인트 URL', 'url')}${c('customApiKey', 'API 키', 'password', 'autocomplete="off"')}
-              <button id="lt-fetch">모델 목록 가져오기</button>
+              <button id="lt-unlink" hidden>저장된 키 연결 해제</button> <button id="lt-fetch">모델 목록 가져오기</button>
               ${c('customHeaders', '추가 헤더', 'area')}${c('customBody', '추가 요청 본문', 'area')}
             </div>
             <h4>생성 옵션</h4>
@@ -1501,6 +1581,7 @@ function models(list = API_MODELS[settings.apiProvider] || []) {
     el('models').replaceChildren(...list.map((v) => new Option(v, v)));
 }
 function sync() {
+    keyStatus();
     el('custom').hidden = settings.apiProvider !== 'custom';
     field('vertexai_region').parentElement.hidden = settings.apiProvider !== 'vertexai';
     field('historyCount').parentElement.hidden = !settings.includeChatHistory;
@@ -1569,6 +1650,7 @@ async function restore(data) {
     }
     save();
     render();
+    if (settings.customApiKey) await commitKey();
 }
 function bind() {
     panel.querySelectorAll('[data-field]').forEach((input) => {
@@ -1599,12 +1681,26 @@ function bind() {
                 }
             }
             if (k === 'enabled' && !settings.enabled) stopAll();
-            if (!privateFields.includes(k)) save();
-            else el('status').textContent = '커스텀 연결 정보는 이 탭에만 유지';
+            if (k === 'customUrl' || !privateFields.includes(k)) save();
+            else if (k === 'customApiKey') el('status').textContent = '키 입력 후 다른 칸을 누르면 저장됩니다';
+            else el('status').textContent = '추가 헤더와 본문은 이 탭에서만 유지';
             sync();
             if (['enabled', 'showInputBtn', 'showTranslateBtn'].includes(k)) refresh();
         };
+        if (k === 'customApiKey') {
+            input.onpaste = () => setTimeout(() => void commitKey(), 0);
+            input.onkeydown = (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    input.blur();
+                }
+            };
+        }
         input.onchange = async () => {
+            if (k === 'customApiKey' || k === 'customUrl') {
+                if (k === 'customUrl' && input.checkValidity() && !settings.customApiKey.trim()) await save(true);
+                else await commitKey();
+            }
             if (input.type === 'number') input.value = settings[k];
             if (k === 'displayMode') {
                 let changed = false;
@@ -1668,7 +1764,16 @@ function bind() {
         }
     };
     action('legacy', () => restore(legacy()));
+    action('unlink', async () => {
+        connection = { url: settings.customUrl.trim(), secretId: '' };
+        settings.customApiKey = '';
+        field('customApiKey').value = '';
+        await save(true);
+        keyStatus();
+        notify('연결을 해제했습니다. 키 자체는 실리태번 키 저장소에 남습니다.');
+    });
     action('fetch', async () => {
+        await commitKey();
         const list = await fetchCustomModels();
         models(list);
         notify(list.length + '개 모델을 불러왔습니다.');
@@ -1807,6 +1912,7 @@ jQuery(() => {
     if (saved) {
         try {
             applyData(parseBackup(saved, defaults));
+            loadConnection(saved);
         } catch {
             notify('저장된 설정을 읽을 수 없습니다. 백업을 확인하세요.', 'error');
         }
@@ -1821,6 +1927,12 @@ jQuery(() => {
     }
     bind();
     render();
+    window.addEventListener('beforeunload', (event) => {
+        if (savingKey || settings.customApiKey.trim()) {
+            event.preventDefault();
+            event.returnValue = true;
+        }
+    });
     eventSource.on(event_types.SETTINGS_UPDATED, () => {
         if (extension_settings[key]) el('status').textContent = '계정에 저장됨';
     });
