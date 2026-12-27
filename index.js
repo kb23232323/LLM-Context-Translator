@@ -910,14 +910,96 @@ function genericPanel(source, target) {
     return check.test(output) ? output : check.test(candidate) ? candidate : source.raw;
 }
 
+function choices(block) {
+    return block.content
+        .trim()
+        .split(/\r?\n\s*(?=\d+[.．、)）])/)
+        .map((line) => line.trim().match(/^(\d+)[.．、)）]\s*([\s\S]+)$/));
+}
+
+const normalizeChoice = (text) => text.replace(/\s+/g, ' ').trim();
+
+function choicePair(m, label, buttonNumber = '') {
+    const e = m?.extra;
+    if (!settings.enabled || e?.bw_hidden || !e?.display_text || !translated(m)) return;
+    const rules = panelRules();
+    const clicked = normalizeChoice(label);
+    const originalBlocks = panelBlocks(e.bw_original, rules);
+    const matches = [];
+    let offset = 0;
+    for (const block of panelBlocks(e.bw_translation, rules)) {
+        const source = originalBlocks.find((p) => p.index >= offset && p.kind === block.kind);
+        if (!source) continue;
+        offset = source.index + source.raw.length;
+        const before = choices(source),
+            after = choices(block);
+        if (before.length < 2 || before.length !== after.length || !before.every(Boolean) || !after.every(Boolean))
+            continue;
+        for (const [, number, text] of after) {
+            const value = normalizeChoice(text);
+            if (buttonNumber && number !== buttonNumber) continue;
+            const prefix = new RegExp('^' + number + '[.．、)）]?\\s*');
+            if (clicked !== value && clicked.replace(prefix, '') !== value) continue;
+            const row = before.find((item) => item[1] === number);
+            if (row) matches.push({ value, original: row[2].trim() });
+        }
+    }
+    return matches.length === 1 ? matches[0] : undefined;
+}
+
+// Let the card handle its click. Only substitute the exact text it writes via /setinput.
+let pendingChoice;
+function trackChoice(event, row) {
+    pendingChoice = undefined;
+    const button = event.target?.closest?.('button,[role="button"],.choice,.option,[data-choice]');
+    if (!row || !button || button.closest('.lt-tools')) return;
+    const id = Number(row.getAttribute('mesid'));
+    const number = button.querySelector('.no,.choice-number')?.textContent.trim().match(/^\d+$/)?.[0];
+    const label = button.querySelector('.tx,.choice-text')?.textContent || button.innerText || button.textContent;
+    const match = choicePair(getContext().chat[id], label, number);
+    if (match) {
+        const valid = ticket(id);
+        const extra = getContext().chat[id].extra;
+        const translation = extra.bw_translation;
+        pendingChoice = {
+            ...match,
+            valid: () => valid() && !extra.bw_hidden && extra.bw_translation === translation,
+            expires: Date.now() + 1500,
+        };
+    }
+}
+function onChoiceInput(event) {
+    const active = pendingChoice;
+    if (!active || event.target.id !== 'send_textarea') return;
+    pendingChoice = undefined;
+    if (event.isTrusted || !settings.enabled || active.expires < Date.now() || !active.valid()) return;
+    if (normalizeChoice(event.target.value) === active.value) event.target.value = active.original;
+}
+function bindChoices() {
+    const attached = new WeakSet();
+    function attach(frame) {
+        const doc = frame?.contentDocument;
+        if (!doc || attached.has(doc)) return;
+        attached.add(doc);
+        doc.addEventListener('click', (event) => trackChoice(event, frame.closest('#chat .mes[mesid]')), true);
+    }
+    eventSource.on('message_iframe_render_ended', (id) => attach(document.getElementById(id)));
+    const chat = document.querySelector('#chat');
+    chat.querySelectorAll('iframe').forEach(attach);
+    chat.addEventListener(
+        'load',
+        (e) => {
+            if (e.target.tagName === 'IFRAME') attach(e.target);
+        },
+        true,
+    );
+    chat.addEventListener('click', (e) => trackChoice(e, e.target.closest('.mes[mesid]')), true);
+    document.addEventListener('input', onChoiceInput, true);
+}
+
 function panelDisplay(source, target) {
     const wrap = (content) => source.open + '\n' + content + '\n' + source.close;
     if (/^\s*1[.．、)）]\s*.+\r?\n\s*2[.．、)）]/.test(source.content)) {
-        const choices = (block) =>
-            block.content
-                .trim()
-                .split(/\r?\n\s*(?=\d+[.．、)）])/)
-                .map((line) => line.trim().match(/^(\d+)[.．、)）]\s*([\s\S]+)$/));
         const before = choices(source),
             after = choices(target);
         if (!before.every(Boolean)) return target.raw;
@@ -1197,6 +1279,7 @@ function save(immediate = false) {
 function stopAll() {
     revision++;
     pendingImages.clear();
+    pendingChoice = undefined;
     if (batch) batch.cancelled = true;
     for (const job of jobs.values()) job.abort();
     undo = undefined;
@@ -1503,7 +1586,7 @@ function mount() {
     const c = control;
     panel.innerHTML = `
     <div class="inline-drawer">
-      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.0.5</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.0.6</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
       <div class="inline-drawer-content">
         <div class="lt-body">
           <div class="lt-head">${c('enabled', '번역기 사용')}<small id="lt-status">실리태번 계정에 자동 저장</small></div>
@@ -1926,6 +2009,7 @@ jQuery(() => {
         }
     }
     bind();
+    bindChoices();
     render();
     window.addEventListener('beforeunload', (event) => {
         if (savingKey || settings.customApiKey.trim()) {
