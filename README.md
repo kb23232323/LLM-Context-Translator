@@ -1,4 +1,4 @@
-# LLM 번역기 Plus 2.0.2
+# LLM 번역기 Plus 2.0.3
 
 SillyTavern 1.19.1의 public/scripts/extensions/third-party 아래에 LLM-Context-Translator 폴더를 놓고 새로고침하세요. 기존 1.5.2 폴더는 확장 경로 바깥에 백업해 두세요. 두 버전을 동시에 켜지 마세요.
 

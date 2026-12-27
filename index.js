@@ -659,9 +659,9 @@ async function callLLMAPI(textToTranslate, messageId, signal) {
                   },
               ]
             : buildContextMessages(context, protectedText.text, messageId);
-    if (/<STAT>/i.test(protectedText.text)) {
+    if (PANEL_TAG.test(protectedText.text)) {
         messages[0].content +=
-            '\nInside <STAT> blocks translate only field values. Preserve all tags, field names before colons, line breaks, empty fields and delimiters (| / ,) exactly.';
+            '\nKeep every STAT, CHOICE, NEWS, BOARD and RANK block in its original position. Translate only values and choice text. Keep each numbered choice on one line with its original number and period. Preserve all tags, field names before colons, line breaks, empty fields and delimiters (| / ,) exactly.';
     }
     if (settings.glossary.trim())
         messages[0].content +=
@@ -751,24 +751,65 @@ function getModelSelectorForApi(api) {
 }
 // Character regexes match the source labels before rendering a status panel.
 // Keep the model response untouched for editing. Only adapt the display copy.
-function statusBlocks(text) {
+const PANEL_TAG = /<(STAT|CHOICE|NEWS|BOARD|RANK)>/i;
+
+function panelBlocks(text) {
     const fences = [...text.matchAll(FENCE_REGEX)];
-    return [...text.matchAll(/<STAT>[^\S\n]*\r?\n([\s\S]*?)\r?\n[ \t]*<\/STAT>/gi)].filter(
-        (m) => !fences.some((f) => m.index >= f.index && m.index < f.index + f[0].length),
-    );
+    return [...text.matchAll(/<(STAT|CHOICE|NEWS|BOARD|RANK)>([\s\S]*?)<\/\1>/gi)]
+        .filter((m) => !fences.some((f) => m.index >= f.index && m.index < f.index + f[0].length))
+        .map(([raw, tag, content], i, list) => ({
+            raw,
+            tag,
+            kind: tag.toUpperCase(),
+            content,
+            index: list[i].index,
+        }));
+}
+
+function panelDisplay(source, target) {
+    const wrap = (content) => '<' + source.tag + '>\n' + content + '\n</' + source.tag + '>';
+    if (source.kind === 'CHOICE') {
+        const choices = (block) =>
+            block.content
+                .trim()
+                .split(/\r?\n\s*(?=\d+[.．、)）])/)
+                .map((line) => line.trim().match(/^(\d+)[.．、)）]\s*([\s\S]+)$/));
+        const before = choices(source),
+            after = choices(target);
+        if (!before.every(Boolean)) return target.raw;
+        if (before.length !== after.length || !after.every(Boolean)) return source.raw;
+        const items = before.map(([_, number]) => {
+            const found = after.find((row) => row[1] === number);
+            return found && number + '. ' + found[2].replace(/\s*\r?\n\s*/g, ' ');
+        });
+        return items.every(Boolean) ? wrap(items.join('\n')) : source.raw;
+    }
+    if (source.kind !== 'STAT') {
+        const fields = (block) =>
+            block.content
+                .trim()
+                .split(/[|｜]/)
+                .map((s) => s.match(/^([^:：]+)[:：]([\s\S]*)$/));
+        const keys = fields(source),
+            values = fields(target);
+        if (!keys.every(Boolean)) return target.raw;
+        if (keys.length !== values.length || !values.every(Boolean)) return source.raw;
+        return wrap(keys.map((row, i) => row[1] + ':' + values[i][2]).join('|'));
+    }
+    return statusDisplay(source, target);
 }
 
 function statusDisplay(source, target) {
     const rows = (block) =>
-        block[1]
+        block.content
             .split(/\r?\n/)
             .filter((line) => line.trim())
             .map((line) => line.match(/^([^:：]+)[:：](.*)$/));
     const fields = rows(source);
     const values = rows(target);
-    if (!fields.length || fields.some((row) => !row)) return target[0];
+    if (!fields.length || fields.some((row) => !row)) return target.raw;
     // A missing field could shift every value into the wrong slot.
-    if (fields.length !== values.length || values.some((row) => !row)) return source[0];
+    if (fields.length !== values.length || values.some((row) => !row)) return source.raw;
     const lines = fields.map(([_, label, originalValue], i) => {
         const value = values[i][2].replaceAll('｜', '|').replaceAll('／', '/');
         const structurallyValid = ['|', '/'].every(
@@ -776,14 +817,14 @@ function statusDisplay(source, target) {
         );
         return label + ':' + (structurallyValid ? value : originalValue);
     });
-    return [source[0].slice(0, 6), ...lines, source[0].slice(-7)].join('\n');
+    return [source.raw.slice(0, 6), ...lines, source.raw.slice(-7)].join('\n');
 }
 
-function formatTranslation(original, translation) {
-    if (!/<STAT>/i.test(original)) return formatBody(original, translation);
-    const sources = statusBlocks(original);
-    const targets = statusBlocks(translation);
-    if (!sources.length || sources.length !== targets.length) return formatBody(original, translation);
+function formatTranslation(original, translation, legacy = false) {
+    if (!PANEL_TAG.test(original)) return formatBody(original, translation);
+    const sources = panelBlocks(original).filter((p) => !legacy || p.kind === 'STAT');
+    const targets = panelBlocks(translation).filter((p) => !legacy || p.kind === 'STAT');
+    if (!sources.length || !targets.length) return formatBody(original, translation);
     const parts = [];
     let a = 0,
         b = 0;
@@ -791,12 +832,13 @@ function formatTranslation(original, translation) {
         const translatedPart = translation.slice(b, endB);
         if (translatedPart.trim()) parts.push(formatBody(original.slice(a, endA).trim(), translatedPart.trim()));
     }
-    for (const [i, source] of sources.entries()) {
-        const target = targets[i];
+    for (const target of targets) {
+        const source = sources.find((p) => p.index >= a && p.kind === target.kind);
+        if (!source) continue;
         body(source.index, target.index);
-        parts.push(statusDisplay(source, target));
-        a = source.index + source[0].length;
-        b = target.index + target[0].length;
+        parts.push(panelDisplay(source, target));
+        a = source.index + source.raw.length;
+        b = target.index + target.raw.length;
     }
     body(original.length, translation.length);
     return parts.join('\n\n');
@@ -1029,11 +1071,15 @@ function icon(parent, symbol, label, action) {
 }
 function repairStatus(id, m) {
     const e = m?.extra;
-    if (!settings.enabled || !e?.bw_translation || e.bw_hidden || !/<STAT>/i.test(e.bw_original)) return;
+    if (!settings.enabled || !e?.bw_translation || e.bw_hidden || !PANEL_TAG.test(e.bw_original)) return;
     if (!translated(m) || !e.display_text) return;
     const fixed = formatTranslation(e.bw_original, e.bw_translation);
     if (fixed === e.display_text) return;
-    if (e.display_text === e.bw_translation || e.display_text === formatBody(e.bw_original, e.bw_translation)) {
+    if (
+        e.display_text === e.bw_translation ||
+        e.display_text === formatBody(e.bw_original, e.bw_translation) ||
+        e.display_text === formatTranslation(e.bw_original, e.bw_translation, true)
+    ) {
         display(id);
     }
 }
@@ -1232,7 +1278,7 @@ function mount() {
     const c = control;
     panel.innerHTML = `
     <div class="inline-drawer">
-      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.0.2</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.0.3</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
       <div class="inline-drawer-content">
         <div class="lt-body">
           <div class="lt-head">${c('enabled', '번역기 사용')}<small id="lt-status">실리태번 계정에 자동 저장</small></div>
