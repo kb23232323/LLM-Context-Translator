@@ -16,6 +16,7 @@ import {
 
 import { key, privateFields, parseBackup, portable, promptKeys } from './storage.js';
 import { extension_settings, getContext } from '../../../extensions.js';
+import { getRegexScripts, RegexProvider } from '../../regex/engine.js';
 import { oai_settings } from '../../../openai.js';
 import { SECRET_KEYS, secret_state } from '../../../secrets.js';
 import { POPUP_TYPE, callGenericPopup } from '../../../popup.js';
@@ -161,6 +162,7 @@ function getDefaultSettings() {
         autoTranslate: false,
         autoTranslateUser: false,
         autoTranslateAfterImageGen: false,
+        separateImageTranslation: true,
         includePersona: true,
         includeCharDescription: true,
         includeChatHistory: true,
@@ -458,10 +460,11 @@ const PLACEHOLDER_REGEX = /\[\[\s*CODE[_\s-]?(\d+)\s*\]\]/gi;
 
 function protectCodeBlocks(text) {
     const blocks = [];
-    if (!settings.protectCode || !text) return { text, blocks };
+    if (!text) return { text, blocks };
 
     const keep = (block) => `[[CODE_${blocks.push(block) - 1}]]`;
 
+    if (!settings.protectCode) return { text: String(text).replace(IMAGE_MARKUP, (m) => keep(m)), blocks };
     let result = String(text).replace(FENCE_REGEX, (m, lead, indent) => lead + keep(m.slice(lead.length)));
     // 닫히지 않은 코드블록(스트리밍 중단 등)은 끝까지 보호
     result = result.replace(OPEN_FENCE_REGEX, (m, lead) => {
@@ -471,6 +474,7 @@ function protectCodeBlocks(text) {
     for (const re of HTML_BLOCK_REGEXES) {
         result = result.replace(re, (m) => `\n${keep(m)}\n`);
     }
+    result = result.replace(IMAGE_MARKUP, (m) => keep(m));
     return { text: result, blocks };
 }
 
@@ -646,6 +650,8 @@ async function callLLMAPI(textToTranslate, messageId, signal) {
         // 코드만 있는 메시지는 번역할 게 없음
         return textToTranslate;
     }
+    const markers = [];
+    if (messageId >= 0) protectedText.text = protectPanelTags(protectedText.text, markers);
     const messages =
         messageId < 0
             ? [
@@ -659,9 +665,14 @@ async function callLLMAPI(textToTranslate, messageId, signal) {
                   },
               ]
             : buildContextMessages(context, protectedText.text, messageId);
-    if (PANEL_TAG.test(protectedText.text)) {
+    if (
+        markers.length ||
+        protectedText.blocks.length ||
+        PANEL_TAG.test(protectedText.text) ||
+        panelRules().some((rule) => rule.test(protectedText.text))
+    ) {
         messages[0].content +=
-            '\nKeep every STAT, CHOICE, NEWS, BOARD and RANK block in its original position. Translate only values and choice text. Keep each numbered choice on one line with its original number and period. Preserve all tags, field names before colons, line breaks, empty fields and delimiters (| / ,) exactly.';
+            '\nCopy every [[PANEL_n]] and [[CODE_n]] placeholder exactly once without changing its number or order. Keep every custom tag and panel in its original position, including opening and closing names, attributes and bracketed markers. Do not translate tag names or keys. Translate only values and choice text. Keep each numbered choice on one line with its original number and period. Preserve all tags, field names before colons, line breaks, empty fields and delimiters (| / ,) exactly.';
     }
     if (settings.glossary.trim())
         messages[0].content +=
@@ -706,7 +717,7 @@ async function callLLMAPI(textToTranslate, messageId, signal) {
             result = result.substring(prefill.length).trim();
         }
         if (!result.trim()) throw Error('빈 번역 응답입니다.');
-        return restoreCodeBlocks(result, protectedText.blocks);
+        return restoreCodeBlocks(restorePanelTags(result, markers), protectedText.blocks);
     } catch (error) {
         throw error;
     }
@@ -751,24 +762,153 @@ function getModelSelectorForApi(api) {
 }
 // Character regexes match the source labels before rendering a status panel.
 // Keep the model response untouched for editing. Only adapt the display copy.
-const PANEL_TAG = /<(STAT|CHOICE|NEWS|BOARD|RANK)>/i;
+// Discover paired custom tags and blocks claimed by enabled display regexes.
+const PANEL_TAG = /(?:<|\[)[\p{L}_][\p{L}\p{N}_.:-]*(?:\s[^<>\]\n]*)?[>\]]/u;
+const HTML_TAG =
+    /^(?:html|head|body|script|style|pre|code|div|span|p|i|em|strong|b|u|s|a|font|small|section|table|tr|td|th|ul|ol|li|h[1-6]|details|summary|blockquote|center|button|textarea|svg|think|thinking|autopic)$/i;
+const IMAGE_MARKUP = /<img\b[^>]*>|<span\b[^>]*data-autopic-slot[^>]*>[^<]*<\/span>/gi;
 
-function panelBlocks(text) {
+function panelRules() {
+    if (typeof getRegexScripts !== 'function' || extension_settings.disabledExtensions?.includes('regex'))
+        return [];
+    return getRegexScripts({ allowedOnly: true })
+        .filter(
+            (r) =>
+                !r.disabled &&
+                r.markdownOnly &&
+                r.placement?.includes(2) &&
+                r.replaceString &&
+                /<[\w!]|~{3}|\x60{3}/.test(r.replaceString) &&
+                r.findRegex &&
+                !r.findRegex.includes('{{'),
+        )
+        .map((r) => {
+            try {
+                const regex = RegexProvider.instance.get(r.findRegex);
+                return regex && new RegExp(regex.source, regex.flags.replace(/[gy]/g, '') + 'g');
+            } catch {
+                return null;
+            }
+        })
+        .filter(Boolean);
+}
+
+function panelBlocks(text, rules = []) {
     const fences = [...text.matchAll(FENCE_REGEX)];
-    return [...text.matchAll(/<(STAT|CHOICE|NEWS|BOARD|RANK)>([\s\S]*?)<\/\1>/gi)]
-        .filter((m) => !fences.some((f) => m.index >= f.index && m.index < f.index + f[0].length))
-        .map(([raw, tag, content], i, list) => ({
-            raw,
-            tag,
-            kind: tag.toUpperCase(),
-            content,
-            index: list[i].index,
-        }));
+    const list = [];
+    const add = (match, kind, open = '', close = '', content = match[0], rule = null) => {
+        const index = match.index,
+            raw = match[0];
+        if (!raw || fences.some((f) => index < f.index + f[0].length && index + raw.length > f.index)) return;
+        list.push({ raw, index, kind, open, close, content, rule });
+    };
+    // Match only paired non-HTML tags. Normal formatting and code remain in the prose.
+    const pairs = [
+        /(<([\p{L}_][\p{L}\p{N}_.:-]*)(?:\s[^<>\n]*)?>)([\s\S]*?)(<\/\2\s*>)/giu,
+        /(\[([\p{L}_][\p{L}\p{N}_.:-]*)(?:[ =][^\]\n]*)?\])([\s\S]*?)(\[\/\2\])/giu,
+    ];
+    for (const re of pairs) {
+        for (const m of text.matchAll(re)) {
+            if (!HTML_TAG.test(m[2])) add(m, m[2].toUpperCase(), m[1], m[4], m[3]);
+            else if (m[2].toLowerCase() === 'span' && /data-autopic-slot/i.test(m[1])) add(m, '#image');
+        }
+    }
+    for (const m of text.matchAll(IMAGE_MARKUP)) add(m, '#image');
+    for (const [i, rule] of rules.entries()) {
+        for (const m of text.matchAll(rule)) {
+            if (!m[0] || !/[\n<\[\{【]/.test(m[0])) continue;
+            const pair = list.find((p) => p.index === m.index && p.raw === m[0]);
+            if (pair) pair.rule = rule;
+            else add(m, '#rule' + i, '', '', m[0], rule);
+        }
+    }
+    let end = 0;
+    return list
+        .sort((a, b) => a.index - b.index || b.raw.length - a.raw.length)
+        .filter((p) => {
+            if (p.index < end) return false;
+            end = p.index + p.raw.length;
+            return true;
+        });
+}
+
+function protectPanelTags(text, markers) {
+    if (/\[\[PANEL_\d+\]\]/i.test(text)) return text;
+    const token = (value) => '[[PANEL_' + (markers.push(value) - 1) + ']]';
+    let result = '',
+        offset = 0;
+    for (const p of panelBlocks(text, panelRules())) {
+        if (p.kind === '#image') continue;
+        // A display rule can use arbitrary delimiters instead of XML-like tags.
+        if (!p.open && p.rule) {
+            const re = new RegExp(p.rule.source, p.rule.flags.replace('g', '').replace('d', '') + 'd');
+            const match = re.exec(p.raw);
+            const captures = match?.indices.slice(1).filter((pair) => pair && pair[0] < pair[1]) || [];
+            if (!captures.length) continue;
+            let cursor = 0,
+                inner = '';
+            for (const [start, end] of captures) {
+                if (start < cursor || end > p.raw.length) continue;
+                if (start > cursor) inner += token(p.raw.slice(cursor, start));
+                inner += p.raw.slice(start, end);
+                cursor = end;
+            }
+            if (cursor < p.raw.length) inner += token(p.raw.slice(cursor));
+            result += text.slice(offset, p.index) + inner;
+            offset = p.index + p.raw.length;
+            continue;
+        }
+        if (!p.open) continue;
+        result += text.slice(offset, p.index) + token(p.open) + p.content + token(p.close);
+        offset = p.index + p.raw.length;
+    }
+    return result + text.slice(offset);
+}
+
+function restorePanelTags(text, markers) {
+    if (!markers.length) return text;
+    let next = 0;
+    const result = text.replace(/\[\[\s*PANEL[_\s-]?(\d+)\s*\]\]/gi, (_, i) => {
+        if (+i !== next || next >= markers.length)
+            throw Error('상태창 표시 순서가 바뀌었습니다. 다시 번역해 주세요.');
+        return markers[next++];
+    });
+    if (next !== markers.length) throw Error('번역에서 상태창 표시가 누락되었습니다. 다시 번역해 주세요.');
+    return result;
+}
+
+function genericPanel(source, target) {
+    if (source.kind === '#image') return source.raw;
+    const wrap = (value) => source.open + value + source.close;
+    const candidate = wrap(target.content);
+    // Preserve keys and separators of line-oriented, pipe-separated and nested panels.
+    const split = (value) => value.split(/(\r?\n|[|｜])/);
+    const before = split(source.content),
+        after = split(target.content);
+    const field = /^(\s*[^:：=\n<>]{1,80}[:：=])([\s\S]*)$/;
+    let output = candidate;
+    if (before.length === after.length) {
+        output = wrap(
+            before
+                .map((part, i) => {
+                    if (i % 2) return part;
+                    const a = part.match(field),
+                        b = after[i].match(field);
+                    if (a && b) return a[1] + b[2];
+                    if (a && !b && source.rule) return part;
+                    return after[i];
+                })
+                .join(''),
+        );
+    }
+    if (!source.rule) return output;
+    const check = new RegExp(source.rule.source, source.rule.flags.replace('g', ''));
+    return check.test(output) ? output : check.test(candidate) ? candidate : source.raw;
 }
 
 function panelDisplay(source, target) {
-    const wrap = (content) => '<' + source.tag + '>\n' + content + '\n</' + source.tag + '>';
-    if (source.kind === 'CHOICE') {
+    const wrap = (content) => source.open + '\n' + content + '\n' + source.close;
+    if (/^\s*1[.．、)）]\s*.+\r?\n\s*2[.．、)）]/.test(source.content)) {
         const choices = (block) =>
             block.content
                 .trim()
@@ -784,18 +924,13 @@ function panelDisplay(source, target) {
         });
         return items.every(Boolean) ? wrap(items.join('\n')) : source.raw;
     }
-    if (source.kind !== 'STAT') {
-        const fields = (block) =>
-            block.content
-                .trim()
-                .split(/[|｜]/)
-                .map((s) => s.match(/^([^:：]+)[:：]([\s\S]*)$/));
-        const keys = fields(source),
-            values = fields(target);
-        if (!keys.every(Boolean)) return target.raw;
-        if (keys.length !== values.length || !values.every(Boolean)) return source.raw;
-        return wrap(keys.map((row, i) => row[1] + ':' + values[i][2]).join('|'));
-    }
+    const lines = source.content.trim().split(/\r?\n/);
+    if (
+        lines.length < 2 ||
+        lines.some((line) => /[|｜]\s*[^:：|]+[:：]/.test(line)) ||
+        !lines.every((line) => /^[^:：\n]+[:：]/.test(line))
+    )
+        return genericPanel(source, target);
     return statusDisplay(source, target);
 }
 
@@ -817,13 +952,18 @@ function statusDisplay(source, target) {
         );
         return label + ':' + (structurallyValid ? value : originalValue);
     });
-    return [source.raw.slice(0, 6), ...lines, source.raw.slice(-7)].join('\n');
+    return (
+        source.open +
+        source.content.replace(/^[^\r\n]+/gm, (row) => (row.trim() ? lines.shift() : row)) +
+        source.close
+    );
 }
 
 function formatTranslation(original, translation, legacy = false) {
-    if (!PANEL_TAG.test(original)) return formatBody(original, translation);
-    const sources = panelBlocks(original).filter((p) => !legacy || p.kind === 'STAT');
-    const targets = panelBlocks(translation).filter((p) => !legacy || p.kind === 'STAT');
+    const rules = panelRules();
+    if (!rules.length && !PANEL_TAG.test(original)) return formatBody(original, translation);
+    const sources = panelBlocks(original, rules).filter((p) => !legacy || p.kind === 'STAT');
+    const targets = panelBlocks(translation, rules).filter((p) => !legacy || p.kind === 'STAT');
     if (!sources.length || !targets.length) return formatBody(original, translation);
     const parts = [];
     let a = 0,
@@ -976,6 +1116,7 @@ function save() {
 
 function stopAll() {
     revision++;
+    pendingImages.clear();
     if (batch) batch.cancelled = true;
     for (const job of jobs.values()) job.abort();
     undo = undefined;
@@ -1012,6 +1153,9 @@ function display(id) {
     // Rebuild Tavern Helper frames without faking a message edit or triggering auto-translation.
     if (document.querySelector('#chat .mes[mesid="' + id + '"]')) {
         void eventSource.emit('TH_REQUEST_RENDER_MESSAGE', id);
+        if (m.mes?.includes('data-autopic-slot')) {
+            void eventSource.emit('EXTENSION_LLM_TRANSLATE_UI_UPDATED', { messageId: id });
+        }
     }
     draw(id);
 }
@@ -1071,7 +1215,7 @@ function icon(parent, symbol, label, action) {
 }
 function repairStatus(id, m) {
     const e = m?.extra;
-    if (!settings.enabled || !e?.bw_translation || e.bw_hidden || !PANEL_TAG.test(e.bw_original)) return;
+    if (!settings.enabled || !e?.bw_translation || e.bw_hidden || !/(?:[<\[【{]|\n)/.test(e.bw_original)) return;
     if (!translated(m) || !e.display_text) return;
     const fixed = formatTranslation(e.bw_original, e.bw_translation);
     if (fixed === e.display_text) return;
@@ -1131,6 +1275,7 @@ function draw(id) {
     });
 }
 function onRow(id) {
+    observeImages(id);
     repairStatus(id, getContext().chat[id]);
     draw(id);
 }
@@ -1278,7 +1423,7 @@ function mount() {
     const c = control;
     panel.innerHTML = `
     <div class="inline-drawer">
-      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.0.3</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.0.4</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
       <div class="inline-drawer-content">
         <div class="lt-body">
           <div class="lt-head">${c('enabled', '번역기 사용')}<small id="lt-status">실리태번 계정에 자동 저장</small></div>
@@ -1289,7 +1434,7 @@ function mount() {
             ${c('displayMode', '번역 표시', { replace: '번역만 보기', both: '번역과 원문 함께 보기', folded: '문단을 눌러 원문 펼치기' })}
             ${c('showTranslateBtn', '메시지에 번역 버튼 표시')}${c('showInputBtn', '입력 번역과 되돌리기 버튼')}
             <h4>자동 번역</h4>
-            ${c('autoTranslate', 'AI 답변')}${c('autoTranslateUser', '내가 보낸 메시지')}${c('autoTranslateAfterImageGen', 'AutoPic 완료까지 AI 번역 대기')}
+            ${c('autoTranslate', '일반 AI 답변')}${c('autoTranslateUser', '내가 보낸 메시지')}${c('autoTranslateAfterImageGen', 'AutoPic 그림 저장 후 답변 번역')}
             ${c('playSoundOnComplete', '다른 창 사용 중 완료음')}
             <h4>문맥 및 서식</h4>
             ${c('protectCode', '코드 블록 보호')}${c('includePersona', '페르소나 포함')}${c('includeCharDescription', '캐릭터 설명과 성격 포함')}${c('includeChatHistory', '이전 대화 포함')}
@@ -1358,7 +1503,6 @@ function models(list = API_MODELS[settings.apiProvider] || []) {
 function sync() {
     el('custom').hidden = settings.apiProvider !== 'custom';
     field('vertexai_region').parentElement.hidden = settings.apiProvider !== 'vertexai';
-    field('autoTranslateAfterImageGen').parentElement.hidden = !settings.autoTranslate;
     field('historyCount').parentElement.hidden = !settings.includeChatHistory;
     field('prefillContent').parentElement.hidden = !settings.prefillEnabled;
     el('summary').textContent =
@@ -1392,8 +1536,8 @@ function download(data) {
 }
 function applyData(data) {
     const s = data.settings;
-    if (s.autoTranslateAfterImageGen && s.autoTranslate === false && !Object.hasOwn(s, 'glossary'))
-        s.autoTranslate = true;
+    // Formerly "AI replies" included image replies, even when the delay option was off.
+    if (!s.separateImageTranslation && s.autoTranslate) s.autoTranslateAfterImageGen = true;
     if (s.apiModel === CUSTOM_MODEL_VALUE || (s.apiProvider === 'custom' && s.customModel))
         s.apiModel = s.customModel || 'default';
     Object.assign(settings, s);
@@ -1537,12 +1681,126 @@ function bind() {
     });
 }
 
-function schedule(id, delay = 150) {
+const pendingImages = new Map();
+const knownImages = new WeakMap();
+
+function imageKeys(m) {
+    return new Set([
+        ...Object.keys(m.extra?.autopic_images ?? {}),
+        ...Object.values(m.extra?.autopic_image_slots ?? {})
+            .map((slot) => slot?.src)
+            .filter(Boolean),
+        ...[...m.mes.matchAll(/<img\b[^>]*data-autopic-id=[^>]*>/gi)].map((match) => match[0]),
+    ]);
+}
+
+function observeImages(id, updated = false) {
+    const m = getContext().chat[id];
+    if (!m?.mes || m.is_user || m.is_system) return;
+    const old = knownImages.get(m);
+    const keys = imageKeys(m);
+    knownImages.set(m, { keys, swipe: m.swipe_id });
+    if (!updated || !settings.enabled || !settings.autoTranslateAfterImageGen) return;
+    if (pendingImages.has(id)) {
+        checkImages(id, true);
+    } else if (old && old.swipe === m.swipe_id && [...keys].some((key) => !old.keys.has(key)) && !translated(m)) {
+        schedule(id, 250, 'autoTranslateAfterImageGen');
+    }
+}
+
+function schedule(id, delay = 150, option = 'autoTranslate') {
     const valid = ticket(id);
     setTimeout(() => {
-        if (valid()) void translateMessage(id);
+        if (valid() && settings.enabled && settings[option]) void translateMessage(id);
     }, delay);
 }
+
+function imageRequests(m) {
+    const config = extension_settings.AutoPic;
+    if (
+        !config ||
+        config.insertType === 'disabled' ||
+        extension_settings.disabledExtensions?.some((name) => /(^|\/)AutoPic$/i.test(name))
+    )
+        return false;
+    const text = m.mes
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"');
+    if (/<autopic\b[^>]*>[\s\S]*?<\/autopic>/i.test(text)) return true;
+    try {
+        const re = config.promptInjection?.regex && RegexProvider.instance.get(config.promptInjection.regex);
+        if (re) return re.test(text);
+    } catch {
+        /* Older AutoPic settings use the default tag. */
+    }
+    return /<pic\b[^>]*\bprompt\s*=/i.test(text);
+}
+
+function waitingSlots(m) {
+    const slots = [...m.mes.matchAll(/data-autopic-slot="([^"]+)"/g)];
+    return slots.map((match) => match[1]).filter((id) => !slotSource(m, id));
+}
+
+function slotSource(m, id) {
+    return (
+        m.extra?.autopic_image_slots?.[id]?.src ||
+        m.swipe_info?.[m.swipe_id ?? 0]?.extra?.autopic_image_slots?.[id]?.src
+    );
+}
+
+function handleReply(id) {
+    observeImages(id);
+    const m = getContext().chat[id];
+    if (!settings.enabled || !m?.mes?.trim() || m.is_user || m.is_system || translated(m)) return;
+    pendingImages.delete(id);
+    const slots = waitingSlots(m);
+    if (!slots.length && !imageRequests(m)) {
+        if (settings.autoTranslate) schedule(id);
+        return;
+    }
+    if (!settings.autoTranslateAfterImageGen) return;
+    const task = { m, slots, swipe: m.swipe_id, cid: chatId(), text: m.mes, started: Date.now() };
+    pendingImages.set(id, task);
+    // Slot writes have no MESSAGE_UPDATED event. Check only pending replies.
+    const poll = () => {
+        if (pendingImages.get(id) !== task) return;
+        checkImages(id, false);
+        if (pendingImages.get(id) === task) setTimeout(poll, 800);
+    };
+    setTimeout(poll, 800);
+}
+
+function checkImages(id, updated) {
+    const task = pendingImages.get(id);
+    if (!task) return;
+    const m = getContext().chat[id];
+    if (
+        !settings.enabled ||
+        !settings.autoTranslateAfterImageGen ||
+        m !== task.m ||
+        chatId() !== task.cid ||
+        m.swipe_id !== task.swipe ||
+        Date.now() - task.started > 1800000
+    ) {
+        pendingImages.delete(id);
+        return;
+    }
+    if (task.slots.length) {
+        if (!task.slots.every((key) => slotSource(m, key))) return;
+    } else {
+        // Inline, replacement and separate-message modes update the source after saving.
+        if (!updated || m.mes === task.text) return;
+        const image =
+            m.extra?.autopic_last_payload ||
+            /data-autopic-id=/.test(m.mes) ||
+            (extension_settings.AutoPic?.insertType === 'new' && !imageRequests(m));
+        if (!image && imageRequests(m)) return;
+    }
+    pendingImages.delete(id);
+    schedule(id, 250, 'autoTranslateAfterImageGen');
+}
+
 jQuery(() => {
     mount();
     const saved = extension_settings[key];
@@ -1572,12 +1830,11 @@ jQuery(() => {
     });
     eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (id) => {
         draw(Number(id));
-        if (settings.enabled && settings.autoTranslate && !settings.autoTranslateAfterImageGen)
-            schedule(Number(id));
+        handleReply(Number(id));
     });
     eventSource.on(event_types.USER_MESSAGE_RENDERED, (id) => {
         draw(Number(id));
-        if (settings.enabled && settings.autoTranslateUser) schedule(Number(id));
+        if (settings.enabled && settings.autoTranslateUser) schedule(Number(id), 150, 'autoTranslateUser');
     });
     eventSource.on(event_types.MESSAGE_SWIPED, (id) => {
         const valid = ticket(Number(id));
@@ -1587,9 +1844,11 @@ jQuery(() => {
     });
     for (const event of [event_types.MESSAGE_UPDATED, event_types.MESSAGE_SWIPED, event_types.MESSAGE_EDITED]) {
         eventSource.on(event, (id) => {
+            if (event !== event_types.MESSAGE_UPDATED) pendingImages.delete(Number(id));
             jobs.get(Number(id))?.abort();
             const m = getContext().chat[id];
             if (m?.extra?.bw_translation && !translated(m)) clearMessage(Number(id));
+            observeImages(Number(id), event === event_types.MESSAGE_UPDATED);
             draw(Number(id));
         });
     }
@@ -1601,22 +1860,6 @@ jQuery(() => {
                 n.querySelectorAll('.mes[mesid]').forEach((row) => onRow(Number(row.getAttribute('mesid'))));
             }
     }).observe(document.querySelector('#chat'), { childList: true });
-    new MutationObserver((records) => {
-        if (!settings.enabled || !settings.autoTranslate || !settings.autoTranslateAfterImageGen) return;
-        if (
-            records.some((r) =>
-                [...r.addedNodes].some(
-                    (n) =>
-                        n.nodeType === 1 &&
-                        n.closest('#toast-container') &&
-                        n.textContent.includes('이미지 생성 및 저장 완료'),
-                ),
-            )
-        ) {
-            const id = getContext().chat.findLastIndex((m) => !m.is_user && !m.is_system);
-            if (id >= 0) schedule(id, 1000);
-        }
-    }).observe(document.body, { childList: true, subtree: true });
     $('#send_textarea').on('input.lt', () => {
         if (undo && $('#send_textarea').val() !== undo.result) {
             undo = undefined;
