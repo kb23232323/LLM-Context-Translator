@@ -1,0 +1,11 @@
+{
+    "display_name": "LLM 번역기 Plus",
+    "loading_order": 10,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "LLM Translator Plus",
+    "version": "2.0.2",
+    "auto_update": false
+}
