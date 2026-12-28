@@ -31,12 +31,14 @@ export function parseBackup(data, defaults) {
     if (!Object.keys(fields).length && !Object.keys(presets).length)
         throw Error('호환되는 설정이나 프리셋이 없습니다.');
     if (fields.apiProvider === 'vertex') fields.apiProvider = 'vertexai';
-    return { settings: single ? {} : fields, presets };
+    const voices = Object.fromEntries(
+        Object.entries(data?.voices ?? {}).filter(([k, v]) => /^(card|group):./.test(k) && typeof v === 'string'),
+    );
+    return { settings: single ? {} : fields, presets, voices };
 }
 
-export function portable(settings, presets) {
+export function portable(settings, presets, voices = {}) {
     const copy = { ...settings };
     for (const k of privateFields) delete copy[k];
-    return { version: '2.0.6', settings: copy, presets };
+    return { version: '2.1.0', settings: copy, presets, voices: { ...voices } };
 }
-

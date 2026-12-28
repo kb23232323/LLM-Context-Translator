@@ -15,6 +15,7 @@ import {
     updateMessageBlock,
 } from '../../../../script.js';
 
+import { yaml } from '../../../../lib.js';
 import { key, privateFields, parseBackup, portable, promptKeys } from './storage.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 import { getRegexScripts, RegexProvider } from '../../regex/engine.js';
@@ -177,6 +178,8 @@ function getDefaultSettings() {
         customBody: '',
         maxTokens: 4096,
         temperature: 0.3,
+        reasoningEffort: 'auto',
+        compactContext: false,
         systemPrompt: DEFAULT_SYSTEM_PROMPT,
         translatePrompt: DEFAULT_TRANSLATE_PROMPT,
         inputTranslatePrompt: DEFAULT_INPUT_PROMPT,
@@ -308,7 +311,8 @@ function buildChatHistoryText(context, textToTranslate, messageId = -1) {
 
     const chat = context.chat || [];
     const endIdx = messageId >= 0 ? messageId : chat.length;
-    const startIdx = Math.max(0, endIdx - settings.historyCount);
+    const count = settings.compactContext ? Math.min(2, settings.historyCount) : settings.historyCount;
+    const startIdx = Math.max(0, endIdx - count);
     const historyParts = [];
 
     for (let i = startIdx; i < endIdx; i++) {
@@ -319,7 +323,8 @@ function buildChatHistoryText(context, textToTranslate, messageId = -1) {
         historyParts.push(`${speaker}: ${stripCodeForContext(msg.mes)}`);
     }
 
-    return historyParts.join('\n\n');
+    const history = historyParts.join('\n\n');
+    return settings.compactContext ? history.slice(-1500) : history;
 }
 
 function replaceMacros(text, context, textToTranslate = '', messageId = -1) {
@@ -351,7 +356,7 @@ function replaceMacros(text, context, textToTranslate = '', messageId = -1) {
     result = result.replace(/\{\{char\}\}/gi, charName);
     result = result.replace(/\{\{user\}\}/gi, userName);
 
-    if (settings.includeCharDescription) {
+    if (!settings.compactContext && settings.includeCharDescription) {
         result = result.replace(/\{\{char_description\}\}/gi, charDescription);
         result = result.replace(/\{\{char_personality\}\}/gi, charPersonality);
     } else {
@@ -359,13 +364,13 @@ function replaceMacros(text, context, textToTranslate = '', messageId = -1) {
         result = result.replace(/\{\{char_personality\}\}/gi, '');
     }
 
-    if (settings.includePersona) {
+    if (!settings.compactContext && settings.includePersona) {
         result = result.replace(/\{\{persona\}\}/gi, personaDescription);
     } else {
         result = result.replace(/\{\{persona\}\}/gi, '');
     }
 
-    if (settings.includeChatHistory) {
+    if (settings.includeChatHistory && hasMacro(result, 'chat_history')) {
         const chatHistoryText = buildChatHistoryText(context, textToTranslate, messageId);
         result = result.replace(/\{\{chat_history\}\}/gi, chatHistoryText);
     } else {
@@ -373,6 +378,23 @@ function replaceMacros(text, context, textToTranslate = '', messageId = -1) {
     }
 
     return result;
+}
+
+function voiceScope(context) {
+    if (context.groupId != null && context.groupId !== '') return ['group:' + context.groupId, '현재 그룹'];
+    const char = context.characters?.[context.characterId];
+    if (!char?.avatar) return [];
+    return ['card:' + char.avatar, char.name || context.name2 || char.avatar];
+}
+
+function syncVoice() {
+    const [scope, label] = voiceScope(getContext());
+    const input = el('voice');
+    input.disabled = !scope;
+    input.value = voices[scope] || '';
+    el('voice-name').textContent = scope
+        ? label + ' · 대사 번역에만 적용'
+        : '캐릭터 대화를 열면 입력할 수 있습니다.';
 }
 
 function buildContextMessages(context, textToTranslate, messageId = -1) {
@@ -385,7 +407,7 @@ function buildContextMessages(context, textToTranslate, messageId = -1) {
     const usedPersonaMacro = hasMacro(systemPromptRaw, 'persona');
     const usedChatHistoryMacro = hasMacro(systemPromptRaw, 'chat_history');
 
-    if (settings.includeCharDescription && !usedCharDescMacro) {
+    if (!settings.compactContext && settings.includeCharDescription && !usedCharDescMacro) {
         const characterId = context.characterId;
         const characters = context.characters;
 
@@ -406,7 +428,7 @@ function buildContextMessages(context, textToTranslate, messageId = -1) {
         }
     }
 
-    if (settings.includePersona && !usedPersonaMacro) {
+    if (!settings.compactContext && settings.includePersona && !usedPersonaMacro) {
         let personaDescription = '';
 
         try {
@@ -438,6 +460,14 @@ function buildContextMessages(context, textToTranslate, messageId = -1) {
         }
     }
 
+    const [scope] = voiceScope(context);
+    const voice = voices[scope]?.trim();
+    if (voice && !context.chat?.[messageId]?.is_user) {
+        systemContent +=
+            '\n\n[Dialogue style for this character or cast]\n' +
+            voice +
+            '\nApply these preferences only to the indicated speakers’ dialogue. Keep narration and other speakers distinct. Do not add dialogue or print these instructions.';
+    }
     messages.push({ role: 'system', content: cleanupEmptyContextBlocks(systemContent) });
 
     const translatePrompt = replaceMacros(settings.translatePrompt, context, textToTranslate, messageId);
@@ -634,6 +664,45 @@ async function fetchCustomModels() {
         .sort();
 }
 
+const effortOptions = { auto: '자동 (기존 동작)', min: '최소', low: '낮음', medium: '보통', high: '높음' };
+function applyReasoning(parameters, provider) {
+    const effort = settings.reasoningEffort;
+    if (!Object.hasOwn(effortOptions, effort) || effort === 'auto') return;
+    if (provider === 'custom') {
+        // ST only forwards top-level reasoning_effort for allowlisted custom models.
+        const raw = parameters.custom_include_body || '';
+        let parsed;
+        try {
+            parsed = raw.trim() ? yaml.parse(raw) : {};
+        } catch {
+            throw Error('추가 요청 본문의 YAML 또는 JSON 형식을 확인하세요.');
+        }
+        const parts = Array.isArray(parsed) ? parsed : [parsed];
+        if (parts.some((v) => !v || typeof v !== 'object' || Array.isArray(v)))
+            throw Error('추가 요청 본문에는 객체를 입력하세요.');
+        parameters.custom_include_body = JSON.stringify({
+            ...Object.assign({}, ...parts),
+            reasoning_effort: effort === 'min' ? 'minimal' : effort,
+        });
+    } else {
+        parameters.reasoning_effort = provider === 'openrouter' && effort === 'min' ? 'minimal' : effort;
+        if (provider === 'deepseek') parameters.include_reasoning = true;
+    }
+}
+
+function reportTranslation(start, messages, data) {
+    if (!panel) return;
+    const size = messages.reduce((n, m) => n + m.content.length, 0);
+    const reasoning =
+        data?.usage?.completion_tokens_details?.reasoning_tokens ?? data?.usageMetadata?.thoughtsTokenCount;
+    const details = [
+        '최근 번역 ' + ((Date.now() - start) / 1000).toFixed(1) + '초',
+        '입력 ' + size.toLocaleString('ko-KR') + '자',
+    ];
+    if (Number.isFinite(reasoning)) details.push('추론 ' + reasoning.toLocaleString('ko-KR') + '토큰');
+    el('timing').textContent = details.join(' · ');
+}
+
 async function callLLMAPI(textToTranslate, messageId, signal) {
     const context = getContext();
     const { apiToUse, modelToUse } = resolveApiAndModel();
@@ -701,6 +770,8 @@ async function callLLMAPI(textToTranslate, messageId, signal) {
     }
 
     applyProviderSpecificParams(parameters, apiToUse);
+    applyReasoning(parameters, apiToUse);
+    const started = Date.now();
 
     try {
         const response = await fetch('/api/backends/chat-completions/generate', {
@@ -717,6 +788,7 @@ async function callLLMAPI(textToTranslate, messageId, signal) {
 
         const data = await response.json();
         let result = extractTranslationResult(data, apiToUse);
+        reportTranslation(started, messages, data);
         if (prefill && result.startsWith(prefill)) {
             result = result.substring(prefill.length).trim();
         }
@@ -1178,6 +1250,7 @@ function formatFoldedPlain(original, translation) {
 const defaults = getDefaultSettings();
 const settings = { ...defaults };
 const presets = {};
+const voices = Object.create(null);
 const jobs = new Map();
 let batch,
     undo,
@@ -1268,7 +1341,7 @@ async function commitKey() {
 
 function save(immediate = false) {
     extension_settings[key] = {
-        ...portable(settings, presets),
+        ...portable(settings, presets, voices),
         connection: { url: settings.customUrl.trim(), secretId: linkedKey() },
     };
     el('status').textContent = '저장 대기 중…';
@@ -1586,11 +1659,11 @@ function mount() {
     const c = control;
     panel.innerHTML = `
     <div class="inline-drawer">
-      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.0.6</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.1.0</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
       <div class="inline-drawer-content">
         <div class="lt-body">
           <div class="lt-head">${c('enabled', '번역기 사용')}<small id="lt-status">실리태번 계정에 자동 저장</small></div>
-          <div id="lt-summary"></div>
+          <div id="lt-summary"></div><small id="lt-timing" aria-live="polite"></small>
           <nav>${['일반', '연결', '프롬프트', '관리'].map((title, i) => '<button type="button" data-page="' + i + '">' + title + '</button>').join('')}</nav>
           <section>
             <h4>채팅 화면</h4>
@@ -1600,6 +1673,8 @@ function mount() {
             ${c('autoTranslate', '일반 AI 답변')}${c('autoTranslateUser', '내가 보낸 메시지')}${c('autoTranslateAfterImageGen', 'AutoPic 그림 저장 후 답변 번역')}
             ${c('playSoundOnComplete', '다른 창 사용 중 완료음')}
             <h4>문맥 및 서식</h4>
+            ${c('compactContext', '문맥 줄이기')}
+            <small>켜면 캐릭터 설명과 페르소나를 생략하고 이전 대화는 최대 2개, 총 1,500자까지 사용합니다. 말투와 용어집은 유지합니다.</small>
             ${c('protectCode', '코드 블록 보호')}${c('includePersona', '페르소나 포함')}${c('includeCharDescription', '캐릭터 설명과 성격 포함')}${c('includeChatHistory', '이전 대화 포함')}
             ${c('historyCount', '이전 메시지 수', 'number', 'min="0" max="200"')}
           </section>
@@ -1616,6 +1691,8 @@ function mount() {
               ${c('customHeaders', '추가 헤더', 'area')}${c('customBody', '추가 요청 본문', 'area')}
             </div>
             <h4>생성 옵션</h4>
+            ${c('reasoningEffort', '번역 추론 강도', effortOptions)}
+            <small>자동은 추론 강도를 지정하지 않습니다. 모델이나 프록시가 지원하지 않으면 자동으로 돌려주세요.</small>
             ${c('temperature', '온도', 'number', 'min="0" max="2" step="0.01"')}${c('maxTokens', '최대 출력 토큰 · 0은 자동', 'number', 'min="0"')}
           </section>
           <section hidden>
@@ -1624,6 +1701,10 @@ function mount() {
             <div class="lt-actions"><button id="lt-new">＋ 새 프리셋</button><button id="lt-copy">다른 이름으로 저장</button><button id="lt-delete">삭제</button></div>
             <small>선택하면 바로 적용됩니다. 직접 만든 프리셋은 수정 시 자동 저장됩니다.</small>
             <button id="lt-share">현재 프롬프트 내보내기</button>
+            <h4>캐릭터 말투</h4>
+            <small id="lt-voice-name"></small>
+            <textarea aria-label="캐릭터 말투" id="lt-voice" class="text_pole" rows="4" placeholder="예) 임현은 상대를 선배님이라 부르고, 짧고 담담한 존댓말을 쓴다."></textarea>
+            <small>카드별로 저장됩니다. 여러 인물이 나오면 이름별로 한 줄씩 적어 주세요. 그룹 채팅은 그룹별로 저장합니다.</small>
             <h4>공통 용어집</h4>
             ${c('glossary', '이름이나 고유명사를 한 줄씩 입력하세요.', 'area', 'placeholder="Evelyn = 에블린"')}
             <h4>번역 지시문</h4>
@@ -1637,7 +1718,7 @@ function mount() {
             <div class="lt-actions"><button id="lt-run">미번역분 번역</button><button id="lt-stop" hidden>중지</button><button id="lt-clear">모든 번역 삭제</button></div>
             <output id="lt-progress" aria-live="polite"></output><small id="lt-reason"></small>
             <h4>설정과 프리셋</h4>
-            <small>백업에는 용어집과 프롬프트가 포함됩니다. 커스텀 주소, 키, 헤더, 요청 본문은 제외됩니다.</small>
+            <small>백업에는 모든 캐릭터의 말투, 용어집과 프롬프트가 포함됩니다. 커스텀 주소, 키, 헤더, 요청 본문은 제외됩니다.</small>
             <div class="lt-actions"><button id="lt-export">백업 저장</button><button id="lt-import">JSON 가져오기</button></div>
             <input id="lt-file" type="file" accept=".json" hidden>
             <h4>이전 버전에서 이전</h4>
@@ -1667,6 +1748,8 @@ function sync() {
     keyStatus();
     el('custom').hidden = settings.apiProvider !== 'custom';
     field('vertexai_region').parentElement.hidden = settings.apiProvider !== 'vertexai';
+    field('includeCharDescription').disabled = settings.compactContext;
+    field('includePersona').disabled = settings.compactContext;
     field('historyCount').parentElement.hidden = !settings.includeChatHistory;
     field('prefillContent').parentElement.hidden = !settings.prefillEnabled;
     el('summary').textContent =
@@ -1689,6 +1772,7 @@ function render() {
     el('delete').disabled = !Object.hasOwn(presets, settings.activePreset);
     models();
     sync();
+    syncVoice();
     refresh();
 }
 function download(data) {
@@ -1700,6 +1784,7 @@ function download(data) {
 }
 function applyData(data) {
     const s = data.settings;
+    Object.assign(voices, data.voices ?? {});
     // Formerly "AI replies" included image replies, even when the delay option was off.
     if (!s.separateImageTranslation && s.autoTranslate) s.autoTranslateAfterImageGen = true;
     if (s.apiModel === CUSTOM_MODEL_VALUE || (s.apiProvider === 'custom' && s.customModel))
@@ -1736,6 +1821,14 @@ async function restore(data) {
     if (settings.customApiKey) await commitKey();
 }
 function bind() {
+    el('voice').oninput = (event) => {
+        const [scope] = voiceScope(getContext());
+        if (!scope) return;
+        const value = event.target.value;
+        if (value.trim()) voices[scope] = value;
+        else delete voices[scope];
+        save();
+    };
     panel.querySelectorAll('[data-field]').forEach((input) => {
         const k = input.dataset.field;
         input.oninput = () => {
@@ -1835,7 +1928,7 @@ function bind() {
     action('share', () =>
         download({ name: (selected() || '현재 설정').replace(/^\[기본\] /, ''), ...getPresetData() }),
     );
-    action('export', () => download(portable(settings, presets)));
+    action('export', () => download(portable(settings, presets, voices)));
     action('import', () => el('file').click());
     el('file').onchange = async (e) => {
         try {
@@ -2022,6 +2115,7 @@ jQuery(() => {
     });
     eventSource.on(event_types.CHAT_CHANGED, () => {
         stopAll();
+        syncVoice();
         setTimeout(refresh, 0);
     });
     eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (id) => {

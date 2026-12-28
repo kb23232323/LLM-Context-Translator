@@ -185,4 +185,19 @@
     font-size: 1em;
 }
 
-#lt-panel button:disabled { opacity: .45; cursor: default; }
+#lt-panel button:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+#lt-panel #lt-timing:not(:empty) {
+    display: block;
+    margin: -5px 0 10px;
+    font-variant-numeric: tabular-nums;
+}
+#lt-panel .lt-switch:has(input:disabled) {
+    opacity: 0.5;
+    cursor: default;
+}
+#lt-panel #lt-voice:disabled {
+    opacity: 0.55;
+}
