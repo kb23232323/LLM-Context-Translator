@@ -664,7 +664,7 @@ async function fetchCustomModels() {
         .sort();
 }
 
-const effortOptions = { auto: '자동 (기존 동작)', min: '최소', low: '낮음', medium: '보통', high: '높음' };
+const effortOptions = { auto: '자동 (기존 동작)', none: '없음', min: '최소', low: '낮음', medium: '보통', high: '높음' };
 function applyReasoning(parameters, provider) {
     const effort = settings.reasoningEffort;
     if (!Object.hasOwn(effortOptions, effort) || effort === 'auto') return;
@@ -686,7 +686,7 @@ function applyReasoning(parameters, provider) {
         });
     } else {
         parameters.reasoning_effort = provider === 'openrouter' && effort === 'min' ? 'minimal' : effort;
-        if (provider === 'deepseek') parameters.include_reasoning = true;
+        if (provider === 'deepseek') parameters.include_reasoning = effort !== 'none';
     }
 }
 
@@ -1659,7 +1659,7 @@ function mount() {
     const c = control;
     panel.innerHTML = `
     <div class="inline-drawer">
-      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.1.0</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.1.1</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
       <div class="inline-drawer-content">
         <div class="lt-body">
           <div class="lt-head">${c('enabled', '번역기 사용')}<small id="lt-status">실리태번 계정에 자동 저장</small></div>
@@ -1692,7 +1692,7 @@ function mount() {
             </div>
             <h4>생성 옵션</h4>
             ${c('reasoningEffort', '번역 추론 강도', effortOptions)}
-            <small>자동은 추론 강도를 지정하지 않습니다. 모델이나 프록시가 지원하지 않으면 자동으로 돌려주세요.</small>
+            <small>자동은 강도를 지정하지 않습니다. 없음은 추론 끄기(none)를 요청합니다. 지원하지 않는 모델이나 프록시는 무시하거나 오류를 반환할 수 있습니다.</small>
             ${c('temperature', '온도', 'number', 'min="0" max="2" step="0.01"')}${c('maxTokens', '최대 출력 토큰 · 0은 자동', 'number', 'min="0"')}
           </section>
           <section hidden>
