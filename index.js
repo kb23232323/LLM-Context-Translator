@@ -18,7 +18,7 @@ import {
 import { yaml } from '../../../../lib.js';
 import { key, privateFields, parseBackup, portable, promptKeys } from './storage.js';
 import { extension_settings, getContext } from '../../../extensions.js';
-import { getRegexScripts, RegexProvider } from '../../regex/engine.js';
+import { RegexProvider } from '../../regex/engine.js';
 import { oai_settings } from '../../../openai.js';
 import { SECRET_KEYS, secret_state, readSecretState } from '../../../secrets.js';
 import { POPUP_TYPE, callGenericPopup } from '../../../popup.js';
@@ -489,6 +489,9 @@ const HTML_BLOCK_REGEXES = [
 ];
 const PLACEHOLDER_REGEX = /\[\[\s*CODE[_\s-]?(\d+)\s*\]\]/gi;
 
+function omitUpdates(text) {
+    return text.replace(/<(UpdateVariable|JSONPatch)\b[^>]*>[\s\S]*?<\/\1\s*>|<StatusPlaceHolderImpl\s*\/>/gi, '');
+}
 function protectCodeBlocks(text) {
     const blocks = [];
     if (!text) return { text, blocks };
@@ -536,37 +539,11 @@ function restoreCodeBlocks(text, blocks) {
     return result;
 }
 
-// 번역문을 텍스트 / 코드 구간으로 분리 (접기·원문병기 모드용)
-function splitCodeSegments(text) {
-    const segments = [];
-    const source = String(text ?? '');
-    const re = new RegExp(FENCE_REGEX.source, 'g');
-    let last = 0;
-    let m;
-    const pushText = (t) => {
-        if (t.trim()) segments.push({ type: 'text', content: t });
-    };
-    while ((m = re.exec(source)) !== null) {
-        const start = m.index + m[1].length;
-        pushText(source.slice(last, start));
-        segments.push({ type: 'code', content: m[0].slice(m[1].length) });
-        last = re.lastIndex;
-    }
-    const rest = source.slice(last);
-    const open = rest.match(OPEN_FENCE_REGEX);
-    if (open) {
-        const start = open.index + open[1].length;
-        pushText(rest.slice(0, start));
-        segments.push({ type: 'code', content: rest.slice(start) });
-    } else {
-        pushText(rest);
-    }
-    return segments;
-}
-
 // 히스토리/참조용 텍스트에서 코드블록 제거 (토큰 절약 + 혼동 방지)
 function stripCodeForContext(text) {
-    if (!settings.protectCode || !text) return text;
+    if (!text) return text;
+    text = omitUpdates(text);
+    if (!settings.protectCode) return text;
     let result = String(text)
         .replace(FENCE_REGEX, '$1[code omitted]')
         .replace(OPEN_FENCE_REGEX, '$1[code omitted]');
@@ -664,7 +641,14 @@ async function fetchCustomModels() {
         .sort();
 }
 
-const effortOptions = { auto: '자동 (기존 동작)', none: '없음', min: '최소', low: '낮음', medium: '보통', high: '높음' };
+const effortOptions = {
+    auto: '자동 (기존 동작)',
+    none: '없음',
+    min: '최소',
+    low: '낮음',
+    medium: '보통',
+    high: '높음',
+};
 function applyReasoning(parameters, provider) {
     const effort = settings.reasoningEffort;
     if (!Object.hasOwn(effortOptions, effort) || effort === 'auto') return;
@@ -718,13 +702,10 @@ async function callLLMAPI(textToTranslate, messageId, signal) {
         throw new Error(`${apiToUse.toUpperCase()} API 키가 설정되지 않았습니다.`);
     }
 
-    const protectedText = protectCodeBlocks(textToTranslate);
-    if (protectedText.blocks.length && !protectedText.text.replace(PLACEHOLDER_REGEX, '').trim()) {
-        // 코드만 있는 메시지는 번역할 게 없음
+    const protectedText =
+        messageId < 0 ? protectCodeBlocks(textToTranslate) : { text: textToTranslate, blocks: [] };
+    if (protectedText.blocks.length && !protectedText.text.replace(PLACEHOLDER_REGEX, '').trim())
         return textToTranslate;
-    }
-    const markers = [];
-    if (messageId >= 0) protectedText.text = protectPanelTags(protectedText.text, markers);
     const messages =
         messageId < 0
             ? [
@@ -738,15 +719,9 @@ async function callLLMAPI(textToTranslate, messageId, signal) {
                   },
               ]
             : buildContextMessages(context, protectedText.text, messageId);
-    if (
-        markers.length ||
-        protectedText.blocks.length ||
-        PANEL_TAG.test(protectedText.text) ||
-        panelRules().some((rule) => rule.test(protectedText.text))
-    ) {
+    if (messageId >= 0 && textToTranslate.startsWith('[1] ') && textToTranslate.includes('\n[2] '))
         messages[0].content +=
-            '\nCopy every [[PANEL_n]] and [[CODE_n]] placeholder exactly once without changing its number or order. Keep every custom tag and panel in its original position, including opening and closing names, attributes and bracketed markers. Do not translate tag names or keys. Translate only values and choice text. Keep each numbered choice on one line with its original number and period. Preserve all tags, field names before colons, line breaks, empty fields and delimiters (| / ,) exactly.';
-    }
+            '\nThe input is a list of visible text fragments in reading order. Translate each fragment on one line. Keep every [number] prefix exactly once and in order, including for unchanged words. Never merge lines.';
     if (settings.glossary.trim())
         messages[0].content +=
             '\n\n[Terminology reference. Use the target language equivalent.]\n' + settings.glossary;
@@ -793,7 +768,7 @@ async function callLLMAPI(textToTranslate, messageId, signal) {
             result = result.substring(prefill.length).trim();
         }
         if (!result.trim()) throw Error('빈 번역 응답입니다.');
-        return restoreCodeBlocks(restorePanelTags(result, markers), protectedText.blocks);
+        return messageId < 0 ? restoreCodeBlocks(result, protectedText.blocks) : result;
     } catch (error) {
         throw error;
     }
@@ -836,417 +811,231 @@ function getModelSelectorForApi(api) {
     };
     return selectors[api] || null;
 }
-// Character regexes match the source labels before rendering a status panel.
-// Keep the model response untouched for editing. Only adapt the display copy.
-// Discover paired custom tags and blocks claimed by enabled display regexes.
-const PANEL_TAG = /(?:<|\[)[\p{L}_][\p{L}\p{N}_.:-]*(?:\s[^<>\]\n]*)?[>\]]/u;
-const HTML_TAG =
-    /^(?:html|head|body|script|style|pre|code|div|span|p|i|em|strong|b|u|s|a|font|small|section|table|tr|td|th|ul|ol|li|h[1-6]|details|summary|blockquote|center|button|textarea|svg|think|thinking|autopic)$/i;
 const IMAGE_MARKUP = /<img\b[^>]*>|<span\b[^>]*data-autopic-slot[^>]*>[^<]*<\/span>/gi;
 
-function panelRules() {
-    if (typeof getRegexScripts !== 'function' || extension_settings.disabledExtensions?.includes('regex'))
-        return [];
-    return getRegexScripts({ allowedOnly: true })
-        .filter(
-            (r) =>
-                !r.disabled &&
-                r.markdownOnly &&
-                r.placement?.includes(2) &&
-                r.replaceString &&
-                /<[\w!]|~{3}|\x60{3}/.test(r.replaceString) &&
-                r.findRegex &&
-                !r.findRegex.includes('{{'),
-        )
-        .map((r) => {
-            try {
-                const regex = RegexProvider.instance.get(r.findRegex);
-                return regex && new RegExp(regex.source, regex.flags.replace(/[gy]/g, '') + 'g');
-            } catch {
-                return null;
-            }
-        })
-        .filter(Boolean);
-}
-
-function panelBlocks(text, rules = []) {
-    const fences = [...text.matchAll(FENCE_REGEX)];
-    const list = [];
-    const add = (match, kind, open = '', close = '', content = match[0], rule = null) => {
-        const index = match.index,
-            raw = match[0];
-        if (!raw || fences.some((f) => index < f.index + f[0].length && index + raw.length > f.index)) return;
-        list.push({ raw, index, kind, open, close, content, rule });
-    };
-    // Match only paired non-HTML tags. Normal formatting and code remain in the prose.
-    const pairs = [
-        /(<([\p{L}_][\p{L}\p{N}_.:-]*)(?:\s[^<>\n]*)?>)([\s\S]*?)(<\/\2\s*>)/giu,
-        /(\[([\p{L}_][\p{L}\p{N}_.:-]*)(?:[ =][^\]\n]*)?\])([\s\S]*?)(\[\/\2\])/giu,
-    ];
-    for (const re of pairs) {
-        for (const m of text.matchAll(re)) {
-            if (!HTML_TAG.test(m[2])) add(m, m[2].toUpperCase(), m[1], m[4], m[3]);
-            else if (m[2].toLowerCase() === 'span' && /data-autopic-slot/i.test(m[1])) add(m, '#image');
-        }
+// The card keeps its text nodes and event handlers. CSS generated content is
+// presentation only and never becomes part of textContent or the chat prompt.
+function fingerprint(value) {
+    let a = 2166136261,
+        b = 5381;
+    for (let i = 0; i < value.length; i++) {
+        const c = value.charCodeAt(i);
+        a = Math.imul(a ^ c, 16777619);
+        b = Math.imul(b, 33) ^ c;
     }
-    for (const m of text.matchAll(IMAGE_MARKUP)) add(m, '#image');
-    for (const [i, rule] of rules.entries()) {
-        for (const m of text.matchAll(rule)) {
-            if (!m[0] || !/[\n<\[\{【]/.test(m[0])) continue;
-            const pair = list.find((p) => p.index === m.index && p.raw === m[0]);
-            if (pair) pair.rule = rule;
-            else add(m, '#rule' + i, '', '', m[0], rule);
-        }
-    }
-    let end = 0;
-    return list
-        .sort((a, b) => a.index - b.index || b.raw.length - a.raw.length)
-        .filter((p) => {
-            if (p.index < end) return false;
-            end = p.index + p.raw.length;
-            return true;
-        });
+    return value.length + ':' + (a >>> 0) + ':' + (b >>> 0);
 }
-
-function protectPanelTags(text, markers) {
-    if (/\[\[PANEL_\d+\]\]/i.test(text)) return text;
-    const token = (value) => '[[PANEL_' + (markers.push(value) - 1) + ']]';
-    let result = '',
-        offset = 0;
-    for (const p of panelBlocks(text, panelRules())) {
-        if (p.kind === '#image') continue;
-        // A display rule can use arbitrary delimiters instead of XML-like tags.
-        if (!p.open && p.rule) {
-            const re = new RegExp(p.rule.source, p.rule.flags.replace('g', '').replace('d', '') + 'd');
-            const match = re.exec(p.raw);
-            const captures = match?.indices.slice(1).filter((pair) => pair && pair[0] < pair[1]) || [];
-            if (!captures.length) continue;
-            let cursor = 0,
-                inner = '';
-            for (const [start, end] of captures) {
-                if (start < cursor || end > p.raw.length) continue;
-                if (start > cursor) inner += token(p.raw.slice(cursor, start));
-                inner += p.raw.slice(start, end);
-                cursor = end;
-            }
-            if (cursor < p.raw.length) inner += token(p.raw.slice(cursor));
-            result += text.slice(offset, p.index) + inner;
-            offset = p.index + p.raw.length;
-            continue;
-        }
-        if (!p.open) continue;
-        result += text.slice(offset, p.index) + token(p.open) + p.content + token(p.close);
-        offset = p.index + p.raw.length;
-    }
-    return result + text.slice(offset);
-}
-
-function restorePanelTags(text, markers) {
-    if (!markers.length) return text;
-    let next = 0;
-    const result = text.replace(/\[\[\s*PANEL[_\s-]?(\d+)\s*\]\]/gi, (_, i) => {
-        if (+i !== next || next >= markers.length)
-            throw Error('상태창 표시 순서가 바뀌었습니다. 다시 번역해 주세요.');
-        return markers[next++];
+const rowBody = (id) => document.querySelector('#chat .mes[mesid="' + id + '"] .mes_text');
+const cleanText = (t) => t.trim().replace(/\s+/g, ' ');
+const ignored =
+    'updatevariable,jsonpatch,statusplaceholderimpl,script,style,template,noscript,textarea,select,input,svg,canvas,[translate="no"],.notranslate,[hidden],[aria-hidden="true"],[contenteditable="true"],.mes_edit_textarea,.lt-tools,rt';
+const frameWatch = new WeakMap();
+const pendingPaint = new Set();
+function schedulePaint(id) {
+    if (pendingPaint.has(id)) return;
+    pendingPaint.add(id);
+    requestAnimationFrame(() => {
+        pendingPaint.delete(id);
+        display(id);
     });
-    if (next !== markers.length) throw Error('번역에서 상태창 표시가 누락되었습니다. 다시 번역해 주세요.');
-    return result;
 }
-
-function genericPanel(source, target) {
-    if (source.kind === '#image') return source.raw;
-    const wrap = (value) => source.open + value + source.close;
-    const candidate = wrap(target.content);
-    // Preserve keys and separators of line-oriented, pipe-separated and nested panels.
-    const split = (value) => value.split(/(\r?\n|[|｜])/);
-    const before = split(source.content),
-        after = split(target.content);
-    const field = /^(\s*[^:：=\n<>]{1,80}[:：=])([\s\S]*)$/;
-    let output = candidate;
-    if (before.length === after.length) {
-        output = wrap(
-            before
-                .map((part, i) => {
-                    if (i % 2) return part;
-                    const a = part.match(field),
-                        b = after[i].match(field);
-                    if (a && b) return a[1] + b[2];
-                    if (a && !b && source.rule) return part;
-                    return after[i];
-                })
-                .join(''),
-        );
-    }
-    if (!source.rule) return output;
-    const check = new RegExp(source.rule.source, source.rule.flags.replace('g', ''));
-    return check.test(output) ? output : check.test(candidate) ? candidate : source.raw;
+function observeFrame(frame, doc, id) {
+    const last = frameWatch.get(frame);
+    if (last?.doc === doc && last.id === id) return;
+    last?.watch.disconnect();
+    const watch = new MutationObserver(() => {
+        if (frame.isConnected) schedulePaint(id);
+    });
+    watch.observe(doc.body, { childList: true, characterData: true, subtree: true });
+    frameWatch.set(frame, { watch, doc, id });
 }
-
-function choices(block) {
-    return block.content
-        .trim()
-        .split(/\r?\n\s*(?=\d+[.．、)）])/)
-        .map((line) => line.trim().match(/^(\d+)[.．、)）]\s*([\s\S]+)$/));
-}
-
-const normalizeChoice = (text) => text.replace(/\s+/g, ' ').trim();
-
-function choicePair(m, label, buttonNumber = '') {
-    const e = m?.extra;
-    if (!settings.enabled || e?.bw_hidden || !e?.display_text || !translated(m)) return;
-    const rules = panelRules();
-    const clicked = normalizeChoice(label);
-    const originalBlocks = panelBlocks(e.bw_original, rules);
-    const matches = [];
-    let offset = 0;
-    for (const block of panelBlocks(e.bw_translation, rules)) {
-        const source = originalBlocks.find((p) => p.index >= offset && p.kind === block.kind);
-        if (!source) continue;
-        offset = source.index + source.raw.length;
-        const before = choices(source),
-            after = choices(block);
-        if (before.length < 2 || before.length !== after.length || !before.every(Boolean) || !after.every(Boolean))
+function visitRoots(root, id, fn, visibleOnly = false) {
+    fn(root);
+    for (const frame of root.querySelectorAll('iframe')) {
+        const doc = frame.contentDocument;
+        if (
+            !doc?.body ||
+            !doc.defaultView ||
+            frame.closest('[translate="no"],.notranslate') ||
+            (visibleOnly && (!frame.getClientRects().length || frame.closest(ignored)))
+        )
             continue;
-        for (const [, number, text] of after) {
-            const value = normalizeChoice(text);
-            if (buttonNumber && number !== buttonNumber) continue;
-            const prefix = new RegExp('^' + number + '[.．、)）]?\\s*');
-            if (clicked !== value && clicked.replace(prefix, '') !== value) continue;
-            const row = before.find((item) => item[1] === number);
-            if (row) matches.push({ value, original: row[2].trim() });
+        observeFrame(frame, doc, id);
+        visitRoots(doc.body, id, fn, visibleOnly);
+    }
+}
+function collect(root, detached = false) {
+    const nodes = [];
+    const walk = root.ownerDocument.createTreeWalker(root, 4);
+    const hidden = new WeakMap();
+    function invisible(el) {
+        if (!el || detached) return false;
+        if (!hidden.has(el)) {
+            const css = el.ownerDocument.defaultView.getComputedStyle(el);
+            hidden.set(
+                el,
+                css.display === 'none' ||
+                    css.visibility === 'hidden' ||
+                    css.opacity === '0' ||
+                    (el !== root && invisible(el.parentElement)),
+            );
         }
+        return hidden.get(el);
     }
-    return matches.length === 1 ? matches[0] : undefined;
+    while (walk.nextNode()) {
+        const node = walk.currentNode,
+            p = node.parentElement;
+        const text = cleanText(node.data);
+        if (!/\p{L}/u.test(text) || p.closest(ignored) || invisible(p)) continue;
+        if (/<(?:UpdateVariable|JSONPatch|StatusPlaceHolderImpl)\b/i.test(text)) continue;
+        if (
+            p.closest('pre,code') &&
+            (settings.protectCode || /<(!doctype|html|script|style)\b/i.test(p.textContent))
+        )
+            continue;
+        nodes.push({ node, text });
+    }
+    return nodes;
 }
-
-// Let the card handle its click. Only substitute the exact text it writes via /setinput.
-let pendingChoice;
-function trackChoice(event, row) {
-    pendingChoice = undefined;
-    const button = event.target?.closest?.('button,[role="button"],.choice,.option,[data-choice]');
-    if (!row || !button || button.closest('.lt-tools')) return;
-    const id = Number(row.getAttribute('mesid'));
-    const number = button.querySelector('.no,.choice-number')?.textContent.trim().match(/^\d+$/)?.[0];
-    const label = button.querySelector('.tx,.choice-text')?.textContent || button.innerText || button.textContent;
-    const match = choicePair(getContext().chat[id], label, number);
-    if (match) {
-        const valid = ticket(id);
-        const extra = getContext().chat[id].extra;
-        const translation = extra.bw_translation;
-        pendingChoice = {
-            ...match,
-            valid: () => valid() && !extra.bw_hidden && extra.bw_translation === translation,
-            expires: Date.now() + 1500,
-        };
+function visibleStrings(id, m) {
+    const root = rowBody(id),
+        values = new Set();
+    if (root) visitRoots(root, id, (r) => collect(r).forEach((x) => values.add(x.text)), true);
+    else {
+        // Batch history outside the viewport: parse formatted markup in an inert template.
+        const ctx = getContext();
+        if (ctx.messageFormatting) {
+            const template = document.createElement('template');
+            template.innerHTML = ctx.messageFormatting(
+                id === 0 ? substituteParams(m.mes, ctx.name1, m.name) : m.mes,
+                m.name,
+                false,
+                m.is_user,
+                id === 0 ? -1 : id,
+            );
+            collect(template.content, true).forEach((x) => values.add(x.text));
+        } else values.add(cleanText(m.mes));
+    }
+    return [...values];
+}
+function parseLines(result, count) {
+    if (count === 1) return [result.trim()];
+    const rows = result
+        .trim()
+        .split(/\r?\n/)
+        .filter((t) => t.trim());
+    const values = rows.map((line, i) => {
+        const match = line.match(/^\s*\[(\d+)\]\s*(.+)$/);
+        if (!match || Number(match[1]) !== i + 1 || !match[2].trim())
+            throw Error('번역 항목 순서가 달라졌습니다. 다시 번역해 주세요.');
+        return match[2].trim();
+    });
+    if (values.length !== count) throw Error('일부 번역 항목이 누락되어 기존 화면을 유지합니다.');
+    return values;
+}
+function legacyPairs(e) {
+    const lines = (t) =>
+        t
+            .replace(/<[^>]+>/g, '\n')
+            .split(/\r?\n/)
+            .map(cleanText)
+            .filter(Boolean);
+    const from = lines(e.bw_original),
+        to = lines(e.bw_translation);
+    const pairs = new Map();
+    if (from.length === to.length)
+        from.forEach((s, i) => {
+            pairs.set(fingerprint(s), to[i]);
+            const num = /^\d+[.)、．）]\s*/;
+            if (num.test(s) && num.test(to[i]) && parseInt(s) === parseInt(to[i]))
+                pairs.set(fingerprint(s.replace(num, '')), to[i].replace(num, ''));
+        });
+    return pairs;
+}
+function labels(e) {
+    if (!e.bw_keys) return legacyPairs(e);
+    const lines = e.bw_keys.length === 1 ? [e.bw_translation] : e.bw_translation.split('\n');
+    return new Map(e.bw_keys.map((key, i) => [key, lines[i]]));
+}
+const visualCSS =
+    '.lt-visual[data-lt-text]{font-size:0!important;letter-spacing:0!important;pointer-events:none!important}.lt-visual[data-lt-text]::before{content:attr(data-lt-prefix) attr(data-lt-text) attr(data-lt-suffix)!important;font-size:var(--lt-size)!important;letter-spacing:var(--lt-space)!important;line-height:var(--lt-height)!important;white-space:pre-wrap}.lt-visual.lt-show[data-lt-text]{font-size:var(--lt-size)!important;letter-spacing:var(--lt-space)!important}.lt-visual.lt-show::before{content:attr(data-lt-prefix) attr(data-lt-text) attr(data-lt-suffix) "\\A"!important;opacity:.85}.lt-visual.lt-fold[data-lt-text]{cursor:pointer;pointer-events:auto!important}';
+function paint(root, map) {
+    const doc = root.ownerDocument;
+    for (const span of root.querySelectorAll('span.lt-visual[data-lt-text]')) {
+        const current = span.firstChild;
+        if (
+            current?.nodeType === 3 &&
+            span.childNodes.length === 1 &&
+            map?.get(fingerprint(cleanText(current.data))) === span.dataset.ltText &&
+            span.dataset.ltMode === settings.displayMode
+        )
+            continue;
+        span.replaceWith(...span.childNodes);
+    }
+    if (!map) return;
+    const matches = collect(root).filter(
+        ({ node, text }) => !node.parentElement.closest('.lt-visual') && map.has(fingerprint(text)),
+    );
+    if (!matches.length) return;
+    if (!doc.getElementById('lt-visual-css')) {
+        const css = doc.createElement('style');
+        css.id = 'lt-visual-css';
+        css.textContent = visualCSS;
+        doc.head.append(css);
+    }
+    for (const { node, text } of matches) {
+        const target = map.get(fingerprint(text));
+        if (!target || target === text) continue;
+        const p = node.parentElement;
+        const css = doc.defaultView.getComputedStyle(p);
+        const span = doc.createElement('span');
+        span.className = 'lt-visual';
+        span.dataset.ltText = target;
+        span.dataset.ltPrefix = /^\s/.test(node.data) ? ' ' : '';
+        span.dataset.ltSuffix = /\s$/.test(node.data) ? ' ' : '';
+        span.dataset.ltMode = settings.displayMode;
+        span.style.setProperty('--lt-size', css.fontSize);
+        span.style.setProperty('--lt-space', css.letterSpacing);
+        span.style.setProperty('--lt-height', css.lineHeight);
+        if (settings.displayMode === 'both') span.classList.add('lt-show');
+        if (
+            settings.displayMode === 'folded' &&
+            doc === document &&
+            !p.closest('button,a,[role=button],[onclick],summary,label')
+        ) {
+            span.classList.add('lt-fold');
+            span.addEventListener('click', () => span.classList.toggle('lt-show'));
+        }
+        node.replaceWith(span);
+        span.append(node);
     }
 }
-function onChoiceInput(event) {
-    const active = pendingChoice;
-    if (!active || event.target.id !== 'send_textarea') return;
-    pendingChoice = undefined;
-    if (event.isTrusted || !settings.enabled || active.expires < Date.now() || !active.valid()) return;
-    if (normalizeChoice(event.target.value) === active.value) event.target.value = active.original;
-}
-function bindChoices() {
-    const attached = new WeakSet();
-    function attach(frame) {
-        const doc = frame?.contentDocument;
-        if (!doc || attached.has(doc)) return;
-        attached.add(doc);
-        doc.addEventListener('click', (event) => trackChoice(event, frame.closest('#chat .mes[mesid]')), true);
-    }
-    eventSource.on('message_iframe_render_ended', (id) => attach(document.getElementById(id)));
+function bindViews() {
     const chat = document.querySelector('#chat');
-    chat.querySelectorAll('iframe').forEach(attach);
+    const refreshNode = (node) => {
+        const row = (node.nodeType === 1 ? node : node.parentElement)?.closest('.mes[mesid]');
+        if (!row) return;
+        const id = Number(row.getAttribute('mesid'));
+        if (getContext().chat[id]?.extra?.bw_translation) schedulePaint(id);
+    };
     chat.addEventListener(
         'load',
         (e) => {
-            if (e.target.tagName === 'IFRAME') attach(e.target);
+            if (e.target.tagName === 'IFRAME') refreshNode(e.target);
         },
         true,
     );
-    chat.addEventListener('click', (e) => trackChoice(e, e.target.closest('.mes[mesid]')), true);
-    document.addEventListener('input', onChoiceInput, true);
-}
-
-function panelDisplay(source, target) {
-    const wrap = (content) => source.open + '\n' + content + '\n' + source.close;
-    if (/^\s*1[.．、)）]\s*.+\r?\n\s*2[.．、)）]/.test(source.content)) {
-        const before = choices(source),
-            after = choices(target);
-        if (!before.every(Boolean)) return target.raw;
-        if (before.length !== after.length || !after.every(Boolean)) return source.raw;
-        const items = before.map(([_, number]) => {
-            const found = after.find((row) => row[1] === number);
-            return found && number + '. ' + found[2].replace(/\s*\r?\n\s*/g, ' ');
-        });
-        return items.every(Boolean) ? wrap(items.join('\n')) : source.raw;
-    }
-    const lines = source.content.trim().split(/\r?\n/);
-    if (
-        lines.length < 2 ||
-        lines.some((line) => /[|｜]\s*[^:：|]+[:：]/.test(line)) ||
-        !lines.every((line) => /^[^:：\n]+[:：]/.test(line))
-    )
-        return genericPanel(source, target);
-    return statusDisplay(source, target);
-}
-
-function statusDisplay(source, target) {
-    const rows = (block) =>
-        block.content
-            .split(/\r?\n/)
-            .filter((line) => line.trim())
-            .map((line) => line.match(/^([^:：]+)[:：](.*)$/));
-    const fields = rows(source);
-    const values = rows(target);
-    if (!fields.length || fields.some((row) => !row)) return target.raw;
-    // A missing field could shift every value into the wrong slot.
-    if (fields.length !== values.length || values.some((row) => !row)) return source.raw;
-    const lines = fields.map(([_, label, originalValue], i) => {
-        const value = values[i][2].replaceAll('｜', '|').replaceAll('／', '/');
-        const structurallyValid = ['|', '/'].every(
-            (sep) => value.split(sep).length === originalValue.split(sep).length,
-        );
-        return label + ':' + (structurallyValid ? value : originalValue);
+    eventSource.on('message_iframe_render_ended', (id) => {
+        const f = document.getElementById(id);
+        if (f) refreshNode(f);
     });
-    return (
-        source.open +
-        source.content.replace(/^[^\r\n]+/gm, (row) => (row.trim() ? lines.shift() : row)) +
-        source.close
-    );
-}
-
-function formatTranslation(original, translation, legacy = false) {
-    const rules = panelRules();
-    if (!rules.length && !PANEL_TAG.test(original)) return formatBody(original, translation);
-    const sources = panelBlocks(original, rules).filter((p) => !legacy || p.kind === 'STAT');
-    const targets = panelBlocks(translation, rules).filter((p) => !legacy || p.kind === 'STAT');
-    if (!sources.length || !targets.length) return formatBody(original, translation);
-    const parts = [];
-    let a = 0,
-        b = 0;
-    function body(endA, endB) {
-        const translatedPart = translation.slice(b, endB);
-        if (translatedPart.trim()) parts.push(formatBody(original.slice(a, endA).trim(), translatedPart.trim()));
-    }
-    for (const target of targets) {
-        const source = sources.find((p) => p.index >= a && p.kind === target.kind);
-        if (!source) continue;
-        body(source.index, target.index);
-        parts.push(panelDisplay(source, target));
-        a = source.index + source.raw.length;
-        b = target.index + target.raw.length;
-    }
-    body(original.length, translation.length);
-    return parts.join('\n\n');
-}
-
-function formatBody(original, translation) {
-    switch (settings.displayMode) {
-        case 'replace':
-            return translation;
-        case 'both': {
-            // 코드블록은 HTML 박스 밖에 원본 그대로 두어야 JS-Slash-Runner 등이 정상 렌더링함
-            const segments = splitCodeSegments(translation);
-            const hasCode = segments.some((seg) => seg.type === 'code');
-            const textOnly = segments
-                .filter((seg) => seg.type === 'text')
-                .map((seg) => seg.content.trim())
-                .join('\n\n');
-            const originalText = hasCode ? stripCodeForContext(original) : original;
-            const box = textOnly.trim()
-                ? `<div class="bw-translation-block">
-                <div class="bw-translation-header">
-                    <i class="fa-solid fa-language"></i> 번역
-                </div>
-                <div class="bw-translation-text">${escapeHtml(textOnly)}</div>
-                <div class="bw-original-text">
-                    <i class="fa-solid fa-file-lines"></i> 원문: ${escapeHtml(originalText)}
-                </div>
-            </div>`
-                : '';
-            if (!hasCode) return box;
-            const codes = segments.filter((seg) => seg.type === 'code').map((seg) => seg.content);
-            return [box, ...codes].filter(Boolean).join('\n\n');
+    new MutationObserver((records) => {
+        for (const { target } of records) {
+            const el = target.nodeType === 1 ? target : target.parentElement;
+            if (el?.closest('.mes_text') || el?.matches('.mes_block')) refreshNode(target);
         }
-        case 'folded':
-            return formatFoldedTranslation(original, translation);
-        default:
-            return translation;
-    }
+    }).observe(chat, { subtree: true, childList: true, characterData: true });
 }
-
-function formatFoldedTranslation(original, translation) {
-    const transSegments = splitCodeSegments(translation);
-    if (transSegments.some((seg) => seg.type === 'code')) {
-        // 코드블록은 접지 않고 원본 그대로, 텍스트 구간만 원문과 짝지어 접기
-        const origTexts = splitCodeSegments(original)
-            .filter((seg) => seg.type === 'text')
-            .map((seg) => seg.content);
-        let textIdx = 0;
-        return transSegments
-            .map((seg) => {
-                if (seg.type === 'code') return `\n\n${seg.content.trim()}\n\n`;
-                const orig = origTexts[textIdx++] ?? '';
-                return formatFoldedPlain(orig, seg.content);
-            })
-            .join('');
-    }
-    return formatFoldedPlain(original, translation);
-}
-
-function formatFoldedPlain(original, translation) {
-    const normalizeText = (text) => String(text ?? '').replace(/<br\s*\/?>/gi, '\n');
-
-    const origParas = normalizeText(original)
-        .split(/\n\s*\n/)
-        .map((p) => p.trim())
-        .filter((p) => p.length > 0);
-    const transParas = normalizeText(translation)
-        .split(/\n\s*\n/)
-        .map((p) => p.trim())
-        .filter((p) => p.length > 0);
-
-    if (origParas.length !== transParas.length || origParas.length === 0) {
-        const transHtml = normalizeText(translation).replace(/\n/g, '<br>');
-        const origHtml = normalizeText(original).replace(/\n/g, '<br>');
-        return (
-            '<details class="bw-fold-details" style="margin-bottom:1em;">' +
-            '<summary class="bw-fold-summary" style="list-style:none;">' +
-            '<span class="bw-fold-trans">' +
-            transHtml +
-            '</span>' +
-            '</summary>' +
-            '<span class="bw-fold-orig">' +
-            origHtml +
-            '</span>' +
-            '</details>'
-        );
-    }
-
-    const parts = [];
-    for (let i = 0; i < transParas.length; i++) {
-        const transLine = transParas[i].replace(/\n/g, '<br>');
-        const origLine = origParas[i].replace(/\n/g, '<br>');
-
-        parts.push(
-            '<details class="bw-fold-details" style="margin-bottom:1em;">' +
-                '<summary class="bw-fold-summary" style="list-style:none;">' +
-                '<span class="bw-fold-trans">' +
-                transLine +
-                '</span>' +
-                '</summary>' +
-                '<span class="bw-fold-orig">' +
-                origLine +
-                '</span>' +
-                '</details>',
-        );
-    }
-
-    return parts.join('');
-}
-
 const defaults = getDefaultSettings();
 const settings = { ...defaults };
 const presets = {};
@@ -1352,7 +1141,7 @@ function save(immediate = false) {
 function stopAll() {
     revision++;
     pendingImages.clear();
-    pendingChoice = undefined;
+
     if (batch) batch.cancelled = true;
     for (const job of jobs.values()) job.abort();
     undo = undefined;
@@ -1373,35 +1162,49 @@ function ticket(id) {
         m?.swipe_id === swipe;
 }
 
-function original(m) {
-    return substituteParams(m.mes, getContext().name1, m.name);
-}
 function translated(m) {
-    return Boolean(m?.extra?.bw_translation && m.extra.bw_original === original(m));
+    const e = m?.extra;
+    return Boolean(
+        e?.bw_translation &&
+            (e.bw_keys
+                ? e.bw_source === fingerprint(m.mes ?? '')
+                : e.bw_original === substituteParams(m.mes ?? '', getContext().name1, m.name)),
+    );
+}
+function migrate(id, m) {
+    const e = m?.extra;
+    if (
+        !e?.bw_translation ||
+        e.bw_keys ||
+        !('bw_original' in e) ||
+        e.bw_hidden ||
+        e.display_text == null ||
+        e.display_text === e.bw_previous
+    )
+        return;
+    if (!Object.hasOwn(e, 'bw_previous') && e.display_text !== e.bw_translation) return;
+    if (e.bw_previous != null) e.display_text = e.bw_previous;
+    else delete e.display_text;
+    if (rowBody(id)) {
+        updateMessageBlock(id, m);
+        void eventSource.emit('TH_REQUEST_RENDER_MESSAGE', id);
+    }
 }
 function display(id) {
     const m = getContext().chat[id];
-    const e = m.extra;
-    if (e.bw_translation && !e.bw_hidden) e.display_text = formatTranslation(e.bw_original, e.bw_translation);
-    else if (e.bw_previous != null) e.display_text = e.bw_previous;
-    else delete e.display_text;
-    updateMessageBlock(id, m);
-    // Rebuild Tavern Helper frames without faking a message edit or triggering auto-translation.
-    if (document.querySelector('#chat .mes[mesid="' + id + '"]')) {
-        void eventSource.emit('TH_REQUEST_RENDER_MESSAGE', id);
-        if (m.mes?.includes('data-autopic-slot')) {
-            void eventSource.emit('EXTENSION_LLM_TRANSLATE_UI_UPDATED', { messageId: id });
-        }
-    }
-    draw(id);
+    migrate(id, m);
+    const root = rowBody(id);
+    if (!root || (!m?.extra?.bw_translation && !root.querySelector('.lt-visual,iframe'))) return;
+    const map = settings.enabled && translated(m) && !m.extra.bw_hidden ? labels(m.extra) : null;
+    visitRoots(root, id, (r) => paint(r, map));
 }
 function clearMessage(id) {
-    const e = getContext().chat[id].extra;
-    delete e.bw_translation;
-    delete e.bw_original;
-    delete e.bw_hidden;
+    const m = getContext().chat[id];
+    migrate(id, m);
+    for (const key of ['bw_original', 'bw_hidden', 'bw_previous', 'bw_translation', 'bw_source', 'bw_keys'])
+        delete m.extra[key];
     display(id);
-    delete e.bw_previous;
+    draw(id);
 }
 async function translateMessage(id, force = false, quiet = false) {
     id = Number(id);
@@ -1413,12 +1216,47 @@ async function translateMessage(id, force = false, quiet = false) {
     jobs.set(id, job);
     draw(id);
     try {
-        const text = original(m);
+        migrate(id, m);
+        if (rowBody(id)) {
+            // Let the host finish replacing fenced HTML with live frames.
+            for (let tick = 0; tick < 8; tick++) {
+                await new Promise((resolve) => setTimeout(resolve, 150));
+                if (!valid() || job.signal.aborted) return 'skip';
+                const root = rowBody(id);
+                if (!root) break;
+                const loading = [...root.querySelectorAll('iframe')].some(
+                    (f) =>
+                        f.contentDocument &&
+                        (!f.contentDocument.body?.textContent.trim() ||
+                            f.contentDocument.readyState === 'loading'),
+                );
+                const markup = [...root.querySelectorAll('pre code')].some(
+                    (c) => /<(!doctype|html|script|style)\b/i.test(c.textContent) && c.getClientRects().length,
+                );
+                if (!loading && !markup) break;
+            }
+        }
+        const fragments = visibleStrings(id, m);
+        if (!fragments.length) {
+            if (quiet) return 'skip';
+            throw Error('표시된 번역 대상이 없습니다. 상태창이 열린 뒤 다시 시도하세요.');
+        }
+        const text =
+            fragments.length === 1
+                ? fragments[0]
+                : fragments.map((str, i) => '[' + (i + 1) + '] ' + str).join('\n');
         const result = await callLLMAPI(text, id, job.signal);
-        if (!valid() || job.signal.aborted || text !== original(m)) return 'skip';
+        if (!valid() || job.signal.aborted) return 'skip';
+        const lines = parseLines(result, fragments.length);
         m.extra ??= {};
-        if (!m.extra.bw_translation) m.extra.bw_previous = m.extra.display_text ?? null;
-        Object.assign(m.extra, { bw_original: text, bw_translation: result, bw_hidden: false });
+        delete m.extra.bw_original;
+        delete m.extra.bw_previous;
+        Object.assign(m.extra, {
+            bw_source: fingerprint(m.mes),
+            bw_keys: fragments.map(fingerprint),
+            bw_translation: lines.join('\n'),
+            bw_hidden: false,
+        });
         display(id);
         await getContext().saveChat();
         if (!quiet) playTranslationCompleteSound();
@@ -1449,21 +1287,6 @@ function icon(parent, symbol, label, action) {
     parent.append(b);
     return b;
 }
-function repairStatus(id, m) {
-    const e = m?.extra;
-    if (!settings.enabled || !e?.bw_translation || e.bw_hidden || !/(?:[<\[【{]|\n)/.test(e.bw_original)) return;
-    if (!translated(m) || !e.display_text) return;
-    const fixed = formatTranslation(e.bw_original, e.bw_translation);
-    if (fixed === e.display_text) return;
-    if (
-        e.display_text === e.bw_translation ||
-        e.display_text === formatBody(e.bw_original, e.bw_translation) ||
-        e.display_text === formatTranslation(e.bw_original, e.bw_translation, true)
-    ) {
-        display(id);
-    }
-}
-
 function draw(id) {
     const row = document.querySelector('#chat .mes[mesid="' + id + '"]');
     const bar = row?.querySelector('.mes_buttons');
@@ -1484,8 +1307,10 @@ function draw(id) {
     if (!done) return;
     const e = m.extra;
     icon(tools, e.bw_hidden ? 'language' : 'book-open', e.bw_hidden ? '번역 보기' : '원문 보기', async () => {
+        migrate(id, m);
         e.bw_hidden = !e.bw_hidden;
         display(id);
+        draw(id);
         await getContext().saveChat();
     });
     icon(tools, 'pen', '번역 수정', async () => {
@@ -1494,9 +1319,19 @@ function draw(id) {
             wide: true,
         });
         if (!valid() || !text?.trim?.() || jobs.has(id)) return;
-        e.bw_translation = text;
+        if (
+            e.bw_keys?.length > 1 &&
+            (text.trim().split(/\r?\n/).length !== e.bw_keys.length ||
+                text
+                    .trim()
+                    .split(/\r?\n/)
+                    .some((line) => !line.trim()))
+        )
+            return notify('번역 항목마다 한 줄씩 유지해 주세요.', 'error');
+        e.bw_translation = text.trim().replace(/\r\n/g, '\n');
         e.bw_hidden = false;
         display(id);
+        draw(id);
         await getContext().saveChat();
     });
     icon(tools, 'trash-can', '번역 삭제', async () => {
@@ -1512,7 +1347,7 @@ function draw(id) {
 }
 function onRow(id) {
     observeImages(id);
-    repairStatus(id, getContext().chat[id]);
+    display(id);
     draw(id);
 }
 
@@ -1659,7 +1494,7 @@ function mount() {
     const c = control;
     panel.innerHTML = `
     <div class="inline-drawer">
-      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.1.1</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.2.1</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
       <div class="inline-drawer-content">
         <div class="lt-body">
           <div class="lt-head">${c('enabled', '번역기 사용')}<small id="lt-status">실리태번 계정에 자동 저장</small></div>
@@ -1667,7 +1502,7 @@ function mount() {
           <nav>${['일반', '연결', '프롬프트', '관리'].map((title, i) => '<button type="button" data-page="' + i + '">' + title + '</button>').join('')}</nav>
           <section>
             <h4>채팅 화면</h4>
-            ${c('displayMode', '번역 표시', { replace: '번역만 보기', both: '번역과 원문 함께 보기', folded: '문단을 눌러 원문 펼치기' })}
+            ${c('displayMode', '번역 표시', { replace: '번역만 보기', both: '번역과 원문 함께 보기', folded: '본문을 눌러 원문 펼치기' })}
             ${c('showTranslateBtn', '메시지에 번역 버튼 표시')}${c('showInputBtn', '입력 번역과 되돌리기 버튼')}
             <h4>자동 번역</h4>
             ${c('autoTranslate', '일반 AI 답변')}${c('autoTranslateUser', '내가 보낸 메시지')}${c('autoTranslateAfterImageGen', 'AutoPic 그림 저장 후 답변 번역')}
@@ -1878,16 +1713,7 @@ function bind() {
                 else await commitKey();
             }
             if (input.type === 'number') input.value = settings[k];
-            if (k === 'displayMode') {
-                let changed = false;
-                getContext().chat.forEach((m, id) => {
-                    if (translated(m)) {
-                        display(id);
-                        changed = true;
-                    }
-                });
-                if (changed) await getContext().saveChat();
-            }
+            if (k === 'displayMode') refresh();
         };
     });
     const selected = () => el('presets').value;
@@ -2102,7 +1928,7 @@ jQuery(() => {
         }
     }
     bind();
-    bindChoices();
+    bindViews();
     render();
     window.addEventListener('beforeunload', (event) => {
         if (savingKey || settings.customApiKey.trim()) {
@@ -2116,14 +1942,15 @@ jQuery(() => {
     eventSource.on(event_types.CHAT_CHANGED, () => {
         stopAll();
         syncVoice();
+        getContext().chat.forEach((m, id) => migrate(id, m));
         setTimeout(refresh, 0);
     });
     eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (id) => {
-        draw(Number(id));
+        onRow(Number(id));
         handleReply(Number(id));
     });
     eventSource.on(event_types.USER_MESSAGE_RENDERED, (id) => {
-        draw(Number(id));
+        onRow(Number(id));
         if (settings.enabled && settings.autoTranslateUser) schedule(Number(id), 150, 'autoTranslateUser');
     });
     eventSource.on(event_types.MESSAGE_SWIPED, (id) => {
@@ -2139,6 +1966,7 @@ jQuery(() => {
             const m = getContext().chat[id];
             if (m?.extra?.bw_translation && !translated(m)) clearMessage(Number(id));
             observeImages(Number(id), event === event_types.MESSAGE_UPDATED);
+            display(Number(id));
             draw(Number(id));
         });
     }
@@ -2156,5 +1984,5 @@ jQuery(() => {
             drawInput();
         }
     });
-    window.LLMTranslatorPlus = { translateMessage, getSettings: () => portable(settings, presets).settings };
+    window.LLMTranslatorPlus = { version: '2.2.1', translateMessage, getSettings: () => portable(settings, presets).settings };
 });

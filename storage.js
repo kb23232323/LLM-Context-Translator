@@ -40,5 +40,5 @@ export function parseBackup(data, defaults) {
 export function portable(settings, presets, voices = {}) {
     const copy = { ...settings };
     for (const k of privateFields) delete copy[k];
-    return { version: '2.1.1', settings: copy, presets, voices: { ...voices } };
+    return { version: '2.2.1', settings: copy, presets, voices: { ...voices } };
 }

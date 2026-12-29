@@ -118,28 +118,6 @@
     opacity: 1;
     color: #53bda1;
 }
-.bw-original-text,
-.bw-fold-orig {
-    display: block;
-    opacity: 0.72;
-    white-space: pre-wrap;
-    border-left: 2px solid #54b49c;
-    padding-left: 0.8em;
-    margin: 0.6em 0;
-}
-.bw-translation-header {
-    font-size: 0.8em;
-    opacity: 0.7;
-}
-.bw-translation-text {
-    white-space: pre-wrap;
-}
-.bw-fold-summary {
-    cursor: pointer;
-}
-.bw-fold-details {
-    margin: 0.35em 0;
-}
 #lt-panel .lt-switch {
     position: relative;
     gap: 12px;
