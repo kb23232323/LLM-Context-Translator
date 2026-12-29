@@ -187,7 +187,7 @@ function getDefaultSettings() {
         prefillEnabled: false,
         prefillContent: 'Understood. Here is the translation:',
         showInputBtn: true,
-        displayMode: 'replace',
+        displayMode: 'folded',
         showTranslateBtn: true,
         playSoundOnComplete: false,
         activePreset: '',
@@ -988,10 +988,48 @@ const visualCSS = `
     content: "\\A" !important;
     white-space: pre !important;
 }
-.lt-visual.lt-fold[data-lt-text] { cursor: pointer !important; pointer-events: auto !important; }
+.lt-visual.lt-fold[data-lt-text], .lt-visual.lt-fold[data-lt-text]::before {
+    cursor: pointer !important;
+    pointer-events: auto !important;
+    touch-action: manipulation;
+}
+[data-lt-original]::after {
+    content: attr(data-lt-original) !important;
+    display: block !important;
+    white-space: pre-wrap !important;
+    overflow-wrap: anywhere;
+    font: inherit;
+    margin: .35em 0 .55em;
+    padding-inline-start: .7em;
+    border-inline-start: 2px solid currentColor;
+    opacity: .76;
+    cursor: pointer;
+    pointer-events: auto !important;
+}
 `;
+const interactive = 'button,a,[role=button],[onclick],summary,label,input,textarea,select,[contenteditable=true]';
+function toggleParagraph(event) {
+    if (!settings.enabled || settings.displayMode !== 'folded' || event.defaultPrevented ||
+        event.target.closest(interactive) || !document.getSelection()?.isCollapsed) return;
+    const root = event.target.closest('.mes_text');
+    if (!root) return;
+    const paragraph = event.target.closest('p,li,blockquote,h1,h2,h3,h4,h5,h6');
+    const block = paragraph && root.contains(paragraph) ? paragraph : event.target.closest('.lt-fold');
+    if (!block || !(block.matches('.lt-fold') || block.querySelector('.lt-fold'))) return;
+    if (block.hasAttribute('data-lt-original')) {
+        block.removeAttribute('data-lt-original');
+        return;
+    }
+    // Generated translations never enter innerText. Read only this paragraph, including inline emphasis.
+    const original = block.innerText.trim();
+    if (original) block.dataset.ltOriginal = original;
+}
 function paint(root, map) {
     const doc = root.ownerDocument;
+    for (const block of root.querySelectorAll('[data-lt-original]')) {
+        if (!map || settings.displayMode !== 'folded' || block.innerText.trim() !== block.dataset.ltOriginal)
+            block.removeAttribute('data-lt-original');
+    }
     for (const span of root.querySelectorAll('span.lt-visual[data-lt-text]')) {
         const source = span.firstElementChild;
         const current = source?.firstChild;
@@ -1033,10 +1071,9 @@ function paint(root, map) {
         if (
             settings.displayMode === 'folded' &&
             doc === document &&
-            !p.closest('button,a,[role=button],[onclick],summary,label')
+            !p.closest(interactive)
         ) {
             span.classList.add('lt-fold');
-            span.addEventListener('click', () => span.classList.toggle('lt-show'));
         }
         node.replaceWith(span);
         source.append(node);
@@ -1045,6 +1082,7 @@ function paint(root, map) {
 }
 function bindViews() {
     const chat = document.querySelector('#chat');
+    chat.addEventListener('click', toggleParagraph, true);
     const refreshNode = (node) => {
         const row = (node.nodeType === 1 ? node : node.parentElement)?.closest('.mes[mesid]');
         if (!row) return;
@@ -1527,7 +1565,7 @@ function mount() {
     const c = control;
     panel.innerHTML = `
     <div class="inline-drawer">
-      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.2.2</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.2.3</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
       <div class="inline-drawer-content">
         <div class="lt-body">
           <div class="lt-head">${c('enabled', '번역기 사용')}<small id="lt-status">실리태번 계정에 자동 저장</small></div>
@@ -1535,7 +1573,7 @@ function mount() {
           <nav>${['일반', '연결', '프롬프트', '관리'].map((title, i) => '<button type="button" data-page="' + i + '">' + title + '</button>').join('')}</nav>
           <section>
             <h4>채팅 화면</h4>
-            ${c('displayMode', '번역 표시', { replace: '번역만 보기', both: '번역과 원문 함께 보기', folded: '본문을 눌러 원문 펼치기' })}
+            ${c('displayMode', '번역 표시', { folded: '문단을 눌러 바로 아래에 원문 펼치기', plain: '번역만 보기 (탭 끄기)', both: '번역과 원문 함께 보기' })}
             ${c('showTranslateBtn', '메시지에 번역 버튼 표시')}${c('showInputBtn', '입력 번역과 되돌리기 버튼')}
             <h4>자동 번역</h4>
             ${c('autoTranslate', '일반 AI 답변')}${c('autoTranslateUser', '내가 보낸 메시지')}${c('autoTranslateAfterImageGen', 'AutoPic 그림 저장 후 답변 번역')}
@@ -1658,6 +1696,7 @@ function applyData(data) {
     if (s.apiModel === CUSTOM_MODEL_VALUE || (s.apiProvider === 'custom' && s.customModel))
         s.apiModel = s.customModel || 'default';
     Object.assign(settings, s);
+    if (settings.displayMode === 'replace') settings.displayMode = 'folded';
     settings.customModel = settings.apiModel === 'default' ? '' : settings.apiModel;
     for (const [name, p] of Object.entries(data.presets))
         if (!Object.hasOwn(BUILTIN_PRESETS, name)) presets[name] = p;
@@ -2017,5 +2056,5 @@ jQuery(() => {
             drawInput();
         }
     });
-    window.LLMTranslatorPlus = { version: '2.2.2', translateMessage, getSettings: () => portable(settings, presets).settings };
+    window.LLMTranslatorPlus = { version: '2.2.3', translateMessage, getSettings: () => portable(settings, presets).settings };
 });
