@@ -3,10 +3,10 @@
     "loading_order": 10,
     "requires": [],
     "optional": [],
-    "js": "start-2.2.1.js",
+    "js": "start-2.2.2.js",
     "css": "style.css",
     "author": "LLM Translator Plus",
-    "version": "2.2.1",
+    "version": "2.2.2",
     "auto_update": false
 }
 

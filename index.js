@@ -957,19 +957,53 @@ function labels(e) {
     const lines = e.bw_keys.length === 1 ? [e.bw_translation] : e.bw_translation.split('\n');
     return new Map(e.bw_keys.map((key, i) => [key, lines[i]]));
 }
-const visualCSS =
-    '.lt-visual[data-lt-text]{font-size:0!important;letter-spacing:0!important;pointer-events:none!important}.lt-visual[data-lt-text]::before{content:attr(data-lt-prefix) attr(data-lt-text) attr(data-lt-suffix)!important;font-size:var(--lt-size)!important;letter-spacing:var(--lt-space)!important;line-height:var(--lt-height)!important;white-space:pre-wrap}.lt-visual.lt-show[data-lt-text]{font-size:var(--lt-size)!important;letter-spacing:var(--lt-space)!important}.lt-visual.lt-show::before{content:attr(data-lt-prefix) attr(data-lt-text) attr(data-lt-suffix) "\\A"!important;opacity:.85}.lt-visual.lt-fold[data-lt-text]{cursor:pointer;pointer-events:auto!important}';
+// Keep the generated translation in the parent's inline formatting context.
+// Only the underlying source needs zero metrics. It stays readable by card handlers.
+const visualCSS = `
+.lt-visual[data-lt-text], .lt-visual[data-lt-text] > .lt-source {
+    all: unset !important;
+    display: inline !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    position: static !important;
+    vertical-align: baseline !important;
+    pointer-events: none !important;
+}
+.lt-visual[data-lt-text]::before {
+    content: attr(data-lt-prefix) attr(data-lt-text) attr(data-lt-suffix) !important;
+    font: inherit !important;
+    letter-spacing: inherit !important;
+    word-spacing: inherit !important;
+    white-space: inherit !important;
+}
+.lt-visual[data-lt-text]:not(.lt-show) > .lt-source {
+    font-size: 0 !important;
+    line-height: 0 !important;
+    letter-spacing: 0 !important;
+    word-spacing: 0 !important;
+    white-space: nowrap !important;
+}
+.lt-visual.lt-show[data-lt-text] > .lt-source::before {
+    content: "\\A" !important;
+    white-space: pre !important;
+}
+.lt-visual.lt-fold[data-lt-text] { cursor: pointer !important; pointer-events: auto !important; }
+`;
 function paint(root, map) {
     const doc = root.ownerDocument;
     for (const span of root.querySelectorAll('span.lt-visual[data-lt-text]')) {
-        const current = span.firstChild;
+        const source = span.firstElementChild;
+        const current = source?.firstChild;
         if (
             current?.nodeType === 3 &&
+            source.childNodes.length === 1 &&
             span.childNodes.length === 1 &&
             map?.get(fingerprint(cleanText(current.data))) === span.dataset.ltText &&
             span.dataset.ltMode === settings.displayMode
         )
             continue;
+        if (source?.classList.contains('lt-source')) source.replaceWith(...source.childNodes);
         span.replaceWith(...span.childNodes);
     }
     if (!map) return;
@@ -987,16 +1021,14 @@ function paint(root, map) {
         const target = map.get(fingerprint(text));
         if (!target || target === text) continue;
         const p = node.parentElement;
-        const css = doc.defaultView.getComputedStyle(p);
+        const source = doc.createElement('span');
+        source.className = 'lt-source';
         const span = doc.createElement('span');
         span.className = 'lt-visual';
         span.dataset.ltText = target;
-        span.dataset.ltPrefix = /^\s/.test(node.data) ? ' ' : '';
-        span.dataset.ltSuffix = /\s$/.test(node.data) ? ' ' : '';
+        span.dataset.ltPrefix = node.data.match(/^\s*/)[0];
+        span.dataset.ltSuffix = node.data.match(/\s*$/)[0];
         span.dataset.ltMode = settings.displayMode;
-        span.style.setProperty('--lt-size', css.fontSize);
-        span.style.setProperty('--lt-space', css.letterSpacing);
-        span.style.setProperty('--lt-height', css.lineHeight);
         if (settings.displayMode === 'both') span.classList.add('lt-show');
         if (
             settings.displayMode === 'folded' &&
@@ -1007,7 +1039,8 @@ function paint(root, map) {
             span.addEventListener('click', () => span.classList.toggle('lt-show'));
         }
         node.replaceWith(span);
-        span.append(node);
+        source.append(node);
+        span.append(source);
     }
 }
 function bindViews() {
@@ -1494,7 +1527,7 @@ function mount() {
     const c = control;
     panel.innerHTML = `
     <div class="inline-drawer">
-      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.2.1</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+      <div class="inline-drawer-toggle inline-drawer-header"><b><i class="fa-solid fa-language"></i> LLM 번역기 Plus <small>2.2.2</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
       <div class="inline-drawer-content">
         <div class="lt-body">
           <div class="lt-head">${c('enabled', '번역기 사용')}<small id="lt-status">실리태번 계정에 자동 저장</small></div>
@@ -1984,5 +2017,5 @@ jQuery(() => {
             drawInput();
         }
     });
-    window.LLMTranslatorPlus = { version: '2.2.1', translateMessage, getSettings: () => portable(settings, presets).settings };
+    window.LLMTranslatorPlus = { version: '2.2.2', translateMessage, getSettings: () => portable(settings, presets).settings };
 });
